@@ -661,7 +661,77 @@ export default function App() {
             });
 
             const data = await resp.json();
-            if (!resp.ok || !data.ok || !data.videoDataUrl) {
+            let resolvedVideoUrl: string | null = data.videoDataUrl || null;
+            let resolvedModelId: string | null = data.modelId || null;
+            if (data.enhancedPrompt) lastEnhanced = data.enhancedPrompt;
+
+            if (resp.ok && data.ok && data.asyncJob && data.jobId) {
+              window.clearInterval(ticker);
+              let retryCount = 0;
+              const maxPolls = 180; // ~10 min max
+              let jobError: string | null = null;
+
+              for (let poll = 0; poll < maxPolls; poll++) {
+                await new Promise((r) => setTimeout(r, 3500));
+                const freshToken = (await auth.currentUser?.getIdToken()) || aiIdToken;
+                const pollResp = await fetch(`/api/gpu-jobs/${data.jobId}`, {
+                  headers: { Authorization: `Bearer ${freshToken}` },
+                });
+                const jobData = await pollResp.json();
+
+                if (jobData.status === 'retry') {
+                  retryCount++;
+                  if (retryCount >= 6) {
+                    jobError = 'A conexão com a GPU foi interrompida durante a geração.';
+                    break;
+                  }
+                  continue;
+                }
+                retryCount = 0;
+
+                if (!jobData.ok || jobData.status === 'error') {
+                  jobError = jobData.error || 'Erro durante a geração na GPU.';
+                  break;
+                }
+
+                const pct = typeof jobData.progress === 'number' ? jobData.progress : 5;
+                const mappedPct = Math.round(
+                  clipStartPct + (pct / 100) * Math.max(1, clipEndPct - clipStartPct)
+                );
+                setProgress(Math.min(clipEndPct, Math.max(clipStartPct, mappedPct)));
+
+                const clipPrefix = clipCount > 1 ? `Clipe ${i + 1}/${clipCount} · ` : '';
+                if (jobData.status === 'queued') {
+                  setStatusMessage(`${clipPrefix}Na fila da GPU (${modelLabel})...`);
+                } else if (jobData.status === 'encoding') {
+                  setStatusMessage(`${clipPrefix}Codificando vídeo MP4 em alta qualidade...`);
+                } else if (jobData.status === 'running') {
+                  const stepInfo =
+                    jobData.step && jobData.totalSteps
+                      ? ` · passo ${jobData.step}/${jobData.totalSteps}`
+                      : '';
+                  setStatusMessage(
+                    `${clipPrefix}Renderizando em HD na GPU (${pct}%${stepInfo})...`
+                  );
+                } else if (jobData.status === 'done' && jobData.videoDataUrl) {
+                  resolvedVideoUrl = jobData.videoDataUrl;
+                  if (jobData.modelId) resolvedModelId = jobData.modelId;
+                  break;
+                }
+              }
+
+              if (!resolvedVideoUrl) {
+                const errMsg =
+                  jobError || 'A geração na GPU demorou demais ou foi interrompida.';
+                if (clips.length === 0) {
+                  setErrorBanner(errMsg);
+                  setStatusMessage(null);
+                  return;
+                }
+                partialStopWarning = `Clipe ${i + 1} interrompido (${errMsg}) — os ${clips.length} clipe(s) já gerados foram preservados e unidos abaixo.`;
+                break;
+              }
+            } else if (!resp.ok || !data.ok || !resolvedVideoUrl) {
               const errMsg =
                 data.message ||
                 data.error ||
@@ -675,10 +745,9 @@ export default function App() {
               break;
             }
 
-            clips.push(data.videoDataUrl);
+            clips.push(resolvedVideoUrl);
             setGeneratedClips([...clips]);
-            if (data.enhancedPrompt) lastEnhanced = data.enhancedPrompt;
-            if (data.modelId) lastModelId = data.modelId;
+            if (resolvedModelId) lastModelId = resolvedModelId;
 
             // Extract last frame if another clip is coming and no next uploaded photo
             if (i + 1 < clipCount && i + 1 >= photos.length) {
@@ -686,7 +755,7 @@ export default function App() {
                 `Clipe ${i + 1}/${clipCount} pronto! Extraindo último frame para continuidade...`
               );
               try {
-                nextStartFrame = await extractLastFrameDataUrl(data.videoDataUrl);
+                nextStartFrame = await extractLastFrameDataUrl(resolvedVideoUrl);
               } catch {
                 nextStartFrame = startImageForClip;
               }

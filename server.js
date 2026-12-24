@@ -684,13 +684,13 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
     }
     const enhancedPrompt = await enhancePromptForRealism(cleanPrompt);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), COLAB_GENERATE_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), 20_000);
     try {
       const headers = { 'Content-Type': 'application/json' };
       if (stored.colabSecret) {
         headers['X-Mind-Worker-Key'] = stored.colabSecret;
       }
-      const resp = await fetch(`${targetColabUrl}/generate-video`, {
+      const resp = await fetch(`${targetColabUrl}/jobs`, {
         method: 'POST',
         headers,
         signal: controller.signal,
@@ -701,8 +701,16 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
           durationSec: Math.max(3, Math.min(5, Math.round(Number(durationSec) || 5))),
         }),
       });
+      if (resp.status === 404) {
+        return res.status(200).json({
+          ok: false,
+          code: 'COLAB_OUTDATED',
+          message:
+            'A Célula 3 do Colab está na versão antiga (sem fila assíncrona). Baixe o notebook atualizado no Painel Admin e rode a Célula 3 novamente.',
+        });
+      }
       const data = await resp.json();
-      if (!resp.ok || !data?.ok || !data?.videoDataUrl) {
+      if (!resp.ok || !data?.ok || !data?.jobId) {
         return res.status(200).json({
           ok: false,
           code: 'COLAB_ERROR',
@@ -711,18 +719,16 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
       }
       return res.json({
         ok: true,
-        modelId: data.modelId || 'Mind IA HD (Wan 2.2)',
-        videoDataUrl: data.videoDataUrl,
+        asyncJob: true,
+        jobId: data.jobId,
         enhancedPrompt,
       });
     } catch (err) {
-      const isTimeout = err?.name === 'AbortError';
       return res.status(200).json({
         ok: false,
-        code: isTimeout ? 'COLAB_TIMEOUT' : 'COLAB_UNREACHABLE',
-        message: isTimeout
-          ? 'A geração na GPU excedeu o tempo limite (4 min 45s). Tente novamente em instantes.'
-          : 'O motor de GPU não respondeu agora. Ele pode ter sido desconectado temporariamente — tente novamente em instantes.',
+        code: 'COLAB_UNREACHABLE',
+        message:
+          'O motor de GPU não respondeu agora. Verifique se a Célula 3 do Colab está em execução.',
         detail: err?.message || String(err),
       });
     } finally {
@@ -894,6 +900,49 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
       modelId: 'Wan 2.2 14B',
       ...primaryFormatted,
     });
+  }
+});
+
+app.get('/api/gpu-jobs/:jobId', verifyIdTokenMiddleware, async (req, res) => {
+  const jobId = String(req.params.jobId || '').trim();
+  if (!/^[a-f0-9]{16,64}$/i.test(jobId)) {
+    return res.status(400).json({ ok: false, error: 'ID de job inválido.' });
+  }
+  const stored = await getStoredGpuConfig();
+  const targetColabUrl = stored.colabUrl.trim().replace(/\/+$/, '');
+  if (!isAllowedColabUrl(targetColabUrl)) {
+    return res.status(200).json({
+      ok: false,
+      status: 'error',
+      error: 'O motor de GPU foi desconectado.',
+    });
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30_000);
+  try {
+    const headers = stored.colabSecret ? { 'X-Mind-Worker-Key': stored.colabSecret } : {};
+    const resp = await fetch(`${targetColabUrl}/jobs/${jobId}`, {
+      headers,
+      signal: controller.signal,
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data?.ok) {
+      return res.status(200).json({
+        ok: false,
+        status: 'error',
+        error: data?.detail || data?.error || `Falha ao consultar job (${resp.status}).`,
+      });
+    }
+    return res.json(data);
+  } catch (err) {
+    return res.status(200).json({
+      ok: false,
+      status: 'retry',
+      error: err?.message || 'Falha temporária ao consultar GPU.',
+    });
+  } finally {
+    clearTimeout(timer);
   }
 });
 
