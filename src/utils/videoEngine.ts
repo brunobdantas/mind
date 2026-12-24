@@ -23,11 +23,39 @@ function compressImageToDataUrl(img: HTMLImageElement, maxSide: number, quality:
   return canvas.toDataURL('image/jpeg', quality);
 }
 
+function compressImageWithinLimit(
+  img: HTMLImageElement,
+  initialMaxSide: number,
+  initialQuality: number,
+  maxLength: number
+): string {
+  let maxSide = initialMaxSide;
+  let quality = initialQuality;
+  let dataUrl = compressImageToDataUrl(img, maxSide, quality);
+
+  for (let attempt = 0; attempt < 6 && dataUrl.length > maxLength; attempt++) {
+    quality = Math.max(0.35, quality - 0.12);
+    maxSide = Math.max(240, Math.round(maxSide * 0.8));
+    dataUrl = compressImageToDataUrl(img, maxSide, quality);
+  }
+  return dataUrl;
+}
+
+export async function compressDataUrl(
+  src: string,
+  maxSide: number,
+  quality: number,
+  maxLength: number
+): Promise<string> {
+  const img = await loadImage(src);
+  return compressImageWithinLimit(img, maxSide, quality, maxLength);
+}
+
 export async function preparePhotoItem(file: File): Promise<UploadedPhoto> {
   const previewUrl = URL.createObjectURL(file);
   const img = await loadImage(previewUrl);
-  const frameDataUrl = compressImageToDataUrl(img, 640, 0.72);
-  const thumbnailDataUrl = compressImageToDataUrl(img, 420, 0.68);
+  const frameDataUrl = compressImageWithinLimit(img, 640, 0.72, 118000);
+  const thumbnailDataUrl = compressImageWithinLimit(img, 420, 0.68, 195000);
   return {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     name: file.name,

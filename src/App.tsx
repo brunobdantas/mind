@@ -54,6 +54,7 @@ import type {
 } from './types';
 import { analyzePromptLocally } from './utils/promptDirector';
 import {
+  compressDataUrl,
   extractLastFrameDataUrl,
   preparePhotoItem,
   renderCinematicVideo,
@@ -120,6 +121,8 @@ export default function App() {
     }
   });
   const [colabUrl, setColabUrl] = useState('');
+  const [colabSecret, setColabSecret] = useState('');
+  const [hasWorkerSecret, setHasWorkerSecret] = useState(false);
   const [colabStatus, setColabStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [isSavingAdminGpu, setIsSavingAdminGpu] = useState(false);
   const [showAdminModal, setShowAdminModal] = useState(false);
@@ -281,7 +284,13 @@ export default function App() {
   };
 
   const removePhoto = (id: string) => {
-    setPhotos((prev) => prev.filter((p) => p.id !== id));
+    setPhotos((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target?.previewUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((p) => p.id !== id);
+    });
   };
 
   const runLocalRender = async (
@@ -374,14 +383,18 @@ export default function App() {
         setErrorBanner(data.error || 'Não foi possível carregar essa imagem de referência.');
         return;
       }
+      const [frameDataUrl, thumbnailDataUrl] = await Promise.all([
+        compressDataUrl(data.dataUrl, 640, 0.72, 118000),
+        compressDataUrl(data.dataUrl, 420, 0.68, 195000),
+      ]);
       setPhotos((prev) => [
         ...prev,
         {
           id: `ref-${item.id}-${Date.now()}`,
           name: item.title || 'Referência de Cenário',
           previewUrl: data.dataUrl,
-          frameDataUrl: data.dataUrl,
-          thumbnailDataUrl: data.dataUrl,
+          frameDataUrl,
+          thumbnailDataUrl,
         },
       ]);
     } catch {
@@ -391,10 +404,29 @@ export default function App() {
     }
   };
 
-  const requestComposedScene = async (sourceImageDataUrl: string, promptText: string): Promise<string | null> => {
+  const ensureAuthTokenForAi = async (): Promise<string | null> => {
+    let currentUser = auth.currentUser;
+    if (!currentUser) {
+      currentUser = await handleSignIn();
+      if (!currentUser) {
+        setErrorBanner('Entre com sua conta Google para gerar vídeos com IA.');
+        return null;
+      }
+    }
+    return currentUser.getIdToken();
+  };
+
+  const requestComposedScene = async (
+    sourceImageDataUrl: string,
+    promptText: string,
+    idToken: string
+  ): Promise<string | null> => {
     const resp = await fetch('/api/compose-scene', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
       body: JSON.stringify({
         prompt: promptText,
         imageDataUrl: sourceImageDataUrl,
@@ -423,10 +455,13 @@ export default function App() {
     }
 
     setErrorBanner(null);
+    const idToken = await ensureAuthTokenForAi();
+    if (!idToken) return;
+
     setIsComposingScene(true);
     setStatusMessage('Etapa 1: Colocando a pessoa da foto dentro do cenário do prompt (Qwen-Image-Edit / FLUX)...');
     try {
-      const sceneUrl = await requestComposedScene(photos[0].frameDataUrl, prompt.trim());
+      const sceneUrl = await requestComposedScene(photos[0].frameDataUrl, prompt.trim(), idToken);
       if (sceneUrl) {
         setComposedSceneUrl(sceneUrl);
         setStatusMessage('Cena (Quadro 1) pronta! Agora clique em "Criar Vídeo Agora" para animar com áudio.');
@@ -442,6 +477,7 @@ export default function App() {
   const handleOpenAdminModal = async () => {
     setShowAdminModal(true);
     setColabStatus(null);
+    setColabSecret('');
     if (!auth.currentUser) return;
     try {
       const idToken = await auth.currentUser.getIdToken();
@@ -451,10 +487,11 @@ export default function App() {
       const data = await resp.json();
       if (data.ok) {
         setColabUrl(data.colabUrl || '');
+        setHasWorkerSecret(Boolean(data.hasWorkerSecret));
         if (data.colabUrl) {
           setColabStatus({
             ok: true,
-            text: `GPU ativa no servidor: ${data.gpuLabel || 'Conectada'}`,
+            text: `GPU ativa no servidor: ${data.gpuLabel || 'Conectada'}${data.hasWorkerSecret ? ' · Chave protegida' : ''}`,
           });
         }
       }
@@ -463,7 +500,7 @@ export default function App() {
     }
   };
 
-  const handleSaveAdminGpu = async (nextUrl: string) => {
+  const handleSaveAdminGpu = async (nextUrl: string, clearSecret = false) => {
     if (!auth.currentUser) return;
     setIsSavingAdminGpu(true);
     setColabStatus(null);
@@ -475,17 +512,23 @@ export default function App() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({ colabUrl: nextUrl.trim() }),
+        body: JSON.stringify({
+          colabUrl: nextUrl.trim(),
+          colabSecret: colabSecret.trim(),
+          clearSecret,
+        }),
       });
       const data = await resp.json();
       if (data.ok) {
         setColabUrl(data.colabUrl || '');
+        setColabSecret('');
+        setHasWorkerSecret(Boolean(data.hasWorkerSecret));
         const active = Boolean(data.colabUrl);
         setServerGpuStatus({ configured: active, gpuLabel: data.gpuLabel || '' });
         setColabStatus({
           ok: true,
           text: active
-            ? `Ativado para todos os usuários! GPU: ${data.gpuLabel || 'Conectada'}`
+            ? `Ativado para todos os usuários! GPU: ${data.gpuLabel || 'Conectada'}${data.hasWorkerSecret ? ' · Chave protegida' : ''}`
             : 'GPU desativada no servidor.',
         });
       } else {
@@ -515,11 +558,18 @@ export default function App() {
     setStatusMessage(null);
     setEnhancedPromptUsed(null);
     setGeneratedClips([]);
+
+    let aiIdToken: string | null = null;
+    if (engine !== 'studio-local') {
+      aiIdToken = await ensureAuthTokenForAi();
+      if (!aiIdToken) return;
+    }
+
     setIsGenerating(true);
     setProgress(5);
 
     try {
-      if (engine !== 'studio-local') {
+      if (engine !== 'studio-local' && aiIdToken) {
         const modelLabel =
           engine === 'colab-gpu'
             ? 'Google Colab GPU (LTX-Video)'
@@ -538,7 +588,11 @@ export default function App() {
               'Etapa 1/2: Colocando a pessoa da foto no cenário do prompt (Qwen-Image-Edit / FLUX)...'
             );
             setProgress(10);
-            const composed = await requestComposedScene(photos[0].frameDataUrl, prompt.trim());
+            const composed = await requestComposedScene(
+              photos[0].frameDataUrl,
+              prompt.trim(),
+              aiIdToken
+            );
             if (composed) {
               initialSceneFrame = composed;
               setComposedSceneUrl(composed);
@@ -585,7 +639,10 @@ export default function App() {
           try {
             const resp = await fetch('/api/generate-ai-video', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${aiIdToken}`,
+              },
               body: JSON.stringify({
                 prompt: scenePrompts[i],
                 imageDataUrl: startImageForClip,
@@ -594,7 +651,6 @@ export default function App() {
                 aspectRatio,
                 durationSec: 5,
                 hfToken: hfToken.trim(),
-                colabUrl: colabUrl.trim(),
               }),
             });
 
@@ -703,6 +759,19 @@ export default function App() {
       const nowIso = new Date().toISOString();
       const safeTitle = (title.trim() || direction.suggestedTitle).slice(0, 120);
 
+      const safeThumbnail =
+        photos[0].thumbnailDataUrl.length <= 198000
+          ? photos[0].thumbnailDataUrl
+          : await compressDataUrl(photos[0].thumbnailDataUrl, 420, 0.65, 195000);
+
+      const safeFrames = await Promise.all(
+        photos.slice(0, 6).map((p) =>
+          p.frameDataUrl.length <= 118000
+            ? Promise.resolve(p.frameDataUrl)
+            : compressDataUrl(p.frameDataUrl, 640, 0.65, 118000)
+        )
+      );
+
       const payload = {
         ownerId: currentUser.uid,
         title: safeTitle,
@@ -713,8 +782,8 @@ export default function App() {
         colorGrade,
         durationSec,
         photoCount: photos.length,
-        thumbnailDataUrl: photos[0].thumbnailDataUrl.slice(0, 199000),
-        storyboardFrames: photos.slice(0, 6).map((p) => p.frameDataUrl.slice(0, 119000)),
+        thumbnailDataUrl: safeThumbnail,
+        storyboardFrames: safeFrames,
         showCaption,
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -764,6 +833,11 @@ export default function App() {
         durationSec: project.durationSec,
         showCaption: project.showCaption,
       });
+      if (project.engine !== 'studio-local') {
+        setStatusMessage(
+          'Prévia de storyboard carregada! Como o vídeo original de IA não fica armazenado em nuvem, clique em "Criar Vídeo Agora" se quiser gerar novamente com IA.'
+        );
+      }
     } catch (err: unknown) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Erro ao re-renderizar o vídeo salvo.'
@@ -980,6 +1054,33 @@ export default function App() {
                   setColabStatus(null);
                 }}
                 placeholder="https://xxxx-xxxx.trycloudflare.com"
+                className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-slate-300">
+                  4. Chave Secreta do Worker (exibida na Célula 3):
+                </label>
+                {hasWorkerSecret && !colabSecret && (
+                  <span className="text-[11px] text-emerald-300 font-medium">
+                    Já salva no servidor
+                  </span>
+                )}
+              </div>
+              <input
+                type="password"
+                value={colabSecret}
+                onChange={(e) => {
+                  setColabSecret(e.target.value);
+                  setColabStatus(null);
+                }}
+                placeholder={
+                  hasWorkerSecret
+                    ? 'Deixe em branco para manter a chave atual ou cole uma nova'
+                    : 'Cole a chave secreta gerada na Célula 3 (opcional para notebook antigo)'
+                }
                 className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
               />
             </div>

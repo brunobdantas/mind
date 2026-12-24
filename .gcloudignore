@@ -2,11 +2,14 @@
 .gitignore
 .env
 .env.*
+.npm/
 .next/cache/
 node_modules/.cache/
 .cache/
 .turbo/
 coverage/
+upload/
+*.log
 *.map
 *.d.ts
 *.tsbuildinfo

@@ -43,6 +43,70 @@ async function verifyIdTokenMiddleware(req, res, next) {
   }
 }
 
+function createRateLimiter({ windowMs, maxRequests, keyFn, message }) {
+  const buckets = new Map();
+
+  // Periodic cleanup to avoid unbounded memory growth
+  const cleanupTimer = setInterval(() => {
+    const cutoff = Date.now() - windowMs;
+    for (const [key, timestamps] of buckets.entries()) {
+      const fresh = timestamps.filter((t) => t > cutoff);
+      if (fresh.length === 0) {
+        buckets.delete(key);
+      } else {
+        buckets.set(key, fresh);
+      }
+    }
+  }, Math.max(60_000, windowMs));
+  cleanupTimer.unref?.();
+
+  return (req, res, next) => {
+    const key = keyFn(req);
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const recent = (buckets.get(key) || []).filter((t) => t > cutoff);
+
+    if (recent.length >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        ok: false,
+        code: 'RATE_LIMITED',
+        message:
+          message ||
+          `Muitas requisições em pouco tempo. Aguarde ${retryAfterSec}s antes de tentar novamente.`,
+      });
+    }
+
+    recent.push(now);
+    buckets.set(key, recent);
+    return next();
+  };
+}
+
+const aiVideoRateLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 8,
+  keyFn: (req) => `uid:${req.user?.uid || req.ip}`,
+  message:
+    'Limite temporário de gerações atingido (8 clipes a cada 10 minutos). Aguarde alguns instantes e tente novamente.',
+});
+
+const composeSceneRateLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 10,
+  keyFn: (req) => `uid:${req.user?.uid || req.ip}`,
+  message:
+    'Limite temporário de composições de cena atingido (10 a cada 10 minutos). Aguarde alguns instantes.',
+});
+
+const referenceSearchRateLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 30,
+  keyFn: (req) => `ip:${req.headers['x-forwarded-for']?.toString().split(',')[0]?.trim() || req.ip}`,
+  message: 'Muitas buscas em pouco tempo. Aguarde alguns segundos e tente novamente.',
+});
+
 function dataUrlToBlob(dataUrl) {
   const match = String(dataUrl).match(/^data:([^;]+);base64,(.+)$/);
   if (!match) {
@@ -166,7 +230,7 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, database: firebaseConfig.firestoreDatabaseId });
 });
 
-app.get('/api/search-scene-references', async (req, res) => {
+app.get('/api/search-scene-references', referenceSearchRateLimiter, async (req, res) => {
   const q = String(req.query.q || '').trim();
   if (q.length < 2) {
     return res.status(400).json({ ok: false, error: 'Digite um termo ou cole um link do YouTube.' });
@@ -260,7 +324,7 @@ app.get('/api/search-scene-references', async (req, res) => {
   }
 });
 
-app.post('/api/fetch-reference-image', async (req, res) => {
+app.post('/api/fetch-reference-image', referenceSearchRateLimiter, async (req, res) => {
   const url = String(req.body?.url || '').trim();
   const allowed =
     /^https:\/\/i\.ytimg\.com\/vi\/[a-zA-Z0-9_-]{11}\/[a-z0-9_]+\.jpg$/i.test(url) ||
@@ -279,7 +343,7 @@ app.post('/api/fetch-reference-image', async (req, res) => {
   }
 });
 
-app.post('/api/compose-scene', async (req, res) => {
+app.post('/api/compose-scene', verifyIdTokenMiddleware, composeSceneRateLimiter, async (req, res) => {
   const { prompt = '', imageDataUrl = '', hfToken = '' } = req.body || {};
 
   if (!prompt || typeof prompt !== 'string' || prompt.trim().length < 3) {
@@ -361,13 +425,15 @@ app.post('/api/compose-scene', async (req, res) => {
   }
 });
 
-const ADMIN_EMAIL = 'brunobdantas@gmail.com';
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'brunobdantas@gmail.com').trim().toLowerCase();
 const GPU_CONFIG_COLLECTION = 'app_config';
 const GPU_CONFIG_DOC_ID = 'gpu_backend';
+const COLAB_GENERATE_TIMEOUT_MS = 240_000;
 
 function verifyAdminMiddleware(req, res, next) {
   return verifyIdTokenMiddleware(req, res, () => {
-    if (req.user?.email !== ADMIN_EMAIL || req.user?.email_verified !== true) {
+    const email = String(req.user?.email || '').trim().toLowerCase();
+    if (email !== ADMIN_EMAIL || req.user?.email_verified !== true) {
       return res.status(403).json({ ok: false, error: 'Acesso restrito ao administrador.' });
     }
     return next();
@@ -377,16 +443,17 @@ function verifyAdminMiddleware(req, res, next) {
 async function getStoredGpuConfig() {
   try {
     const snap = await adminDb.collection(GPU_CONFIG_COLLECTION).doc(GPU_CONFIG_DOC_ID).get();
-    if (!snap.exists) return { colabUrl: '', gpuLabel: '', updatedAt: '' };
+    if (!snap.exists) return { colabUrl: '', colabSecret: '', gpuLabel: '', updatedAt: '' };
     const data = snap.data() || {};
     return {
       colabUrl: typeof data.colabUrl === 'string' ? data.colabUrl : '',
+      colabSecret: typeof data.colabSecret === 'string' ? data.colabSecret : '',
       gpuLabel: typeof data.gpuLabel === 'string' ? data.gpuLabel : '',
       updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : '',
     };
   } catch (err) {
     console.error('Failed reading GPU config:', err?.message || err);
-    return { colabUrl: '', gpuLabel: '', updatedAt: '' };
+    return { colabUrl: '', colabSecret: '', gpuLabel: '', updatedAt: '' };
   }
 }
 
@@ -410,7 +477,7 @@ app.get('/api/colab-notebook', (_req, res) => {
   res.download(nbPath, 'mind-colab-gpu.ipynb');
 });
 
-// Public status (never leaks the Colab URL)
+// Public status (never leaks the Colab URL or worker secret)
 app.get('/api/gpu-status', async (_req, res) => {
   const cfg = await getStoredGpuConfig();
   return res.json({
@@ -423,21 +490,36 @@ app.get('/api/gpu-status', async (_req, res) => {
 
 app.get('/api/admin/gpu-config', verifyAdminMiddleware, async (_req, res) => {
   const cfg = await getStoredGpuConfig();
-  return res.json({ ok: true, ...cfg });
+  return res.json({
+    ok: true,
+    colabUrl: cfg.colabUrl,
+    hasWorkerSecret: Boolean(cfg.colabSecret),
+    gpuLabel: cfg.gpuLabel,
+    updatedAt: cfg.updatedAt,
+  });
 });
 
 app.post('/api/admin/gpu-config', verifyAdminMiddleware, async (req, res) => {
   const rawUrl = String(req.body?.colabUrl || '').trim().replace(/\/+$/, '');
+  const rawSecret = typeof req.body?.colabSecret === 'string' ? req.body.colabSecret.trim() : '';
+  const clearSecret = req.body?.clearSecret === true;
   const nowIso = new Date().toISOString();
 
   if (!rawUrl) {
     await adminDb.collection(GPU_CONFIG_COLLECTION).doc(GPU_CONFIG_DOC_ID).set({
       colabUrl: '',
+      colabSecret: '',
       gpuLabel: '',
       updatedAt: nowIso,
       updatedBy: req.user.email,
     });
-    return res.json({ ok: true, colabUrl: '', gpuLabel: '', updatedAt: nowIso });
+    return res.json({
+      ok: true,
+      colabUrl: '',
+      hasWorkerSecret: false,
+      gpuLabel: '',
+      updatedAt: nowIso,
+    });
   }
 
   if (!isAllowedColabUrl(rawUrl)) {
@@ -447,12 +529,23 @@ app.post('/api/admin/gpu-config', verifyAdminMiddleware, async (req, res) => {
     });
   }
 
+  const existing = await getStoredGpuConfig();
+  const effectiveSecret = clearSecret ? '' : rawSecret || existing.colabSecret || '';
+
   let gpuLabel = 'GPU Conectada';
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10000);
-    const resp = await fetch(`${rawUrl}/health`, { signal: controller.signal });
+    const headers = effectiveSecret ? { 'X-Mind-Worker-Key': effectiveSecret } : {};
+    const resp = await fetch(`${rawUrl}/health`, { headers, signal: controller.signal });
     clearTimeout(timer);
+    if (resp.status === 401 || resp.status === 403) {
+      return res.status(200).json({
+        ok: false,
+        error:
+          'Chave do Worker Colab inválida ou ausente. Copie a Chave Secreta exibida na Célula 3 do notebook e cole no campo correspondente.',
+      });
+    }
     if (!resp.ok) {
       return res.status(200).json({
         ok: false,
@@ -477,16 +570,24 @@ app.post('/api/admin/gpu-config', verifyAdminMiddleware, async (req, res) => {
 
   await adminDb.collection(GPU_CONFIG_COLLECTION).doc(GPU_CONFIG_DOC_ID).set({
     colabUrl: rawUrl,
+    colabSecret: effectiveSecret,
     gpuLabel,
     updatedAt: nowIso,
     updatedBy: req.user.email,
   });
 
-  return res.json({ ok: true, colabUrl: rawUrl, gpuLabel, updatedAt: nowIso });
+  return res.json({
+    ok: true,
+    colabUrl: rawUrl,
+    hasWorkerSecret: Boolean(effectiveSecret),
+    gpuLabel,
+    updatedAt: nowIso,
+  });
 });
 
 app.post('/api/colab-health', verifyAdminMiddleware, async (req, res) => {
   const colabUrl = String(req.body?.colabUrl || '').trim().replace(/\/+$/, '');
+  const colabSecret = typeof req.body?.colabSecret === 'string' ? req.body.colabSecret.trim() : '';
   if (!isAllowedColabUrl(colabUrl)) {
     return res.status(400).json({
       ok: false,
@@ -496,7 +597,8 @@ app.post('/api/colab-health', verifyAdminMiddleware, async (req, res) => {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10000);
-    const resp = await fetch(`${colabUrl}/health`, { signal: controller.signal });
+    const headers = colabSecret ? { 'X-Mind-Worker-Key': colabSecret } : {};
+    const resp = await fetch(`${colabUrl}/health`, { headers, signal: controller.signal });
     clearTimeout(timer);
     if (!resp.ok) {
       return res.status(200).json({ ok: false, error: `Colab retornou status ${resp.status}.` });
@@ -512,7 +614,7 @@ app.post('/api/colab-health', verifyAdminMiddleware, async (req, res) => {
   }
 });
 
-app.post('/api/generate-ai-video', async (req, res) => {
+app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, async (req, res) => {
   const {
     prompt = '',
     imageDataUrl = '',
@@ -521,7 +623,6 @@ app.post('/api/generate-ai-video', async (req, res) => {
     aspectRatio = '16:9',
     durationSec = 5,
     hfToken = '',
-    colabUrl = '',
   } = req.body || {};
 
   if (!prompt || typeof prompt !== 'string' || prompt.trim().length < 3) {
@@ -534,11 +635,8 @@ app.post('/api/generate-ai-video', async (req, res) => {
   const cleanPrompt = prompt.trim().slice(0, 5000);
 
   if (engine === 'colab-gpu') {
-    let targetColabUrl = String(colabUrl || '').trim().replace(/\/+$/, '');
-    if (!targetColabUrl) {
-      const stored = await getStoredGpuConfig();
-      targetColabUrl = stored.colabUrl.trim().replace(/\/+$/, '');
-    }
+    const stored = await getStoredGpuConfig();
+    const targetColabUrl = stored.colabUrl.trim().replace(/\/+$/, '');
     if (!isAllowedColabUrl(targetColabUrl)) {
       return res.status(200).json({
         ok: false,
@@ -547,10 +645,17 @@ app.post('/api/generate-ai-video', async (req, res) => {
           'O motor de IA principal está offline no momento. O administrador precisa ativar a GPU no painel Admin (ou você pode usar o modo avançado com token próprio).',
       });
     }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), COLAB_GENERATE_TIMEOUT_MS);
     try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (stored.colabSecret) {
+        headers['X-Mind-Worker-Key'] = stored.colabSecret;
+      }
       const resp = await fetch(`${targetColabUrl}/generate-video`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
+        signal: controller.signal,
         body: JSON.stringify({
           imageDataUrl,
           prompt: cleanPrompt,
@@ -563,7 +668,7 @@ app.post('/api/generate-ai-video', async (req, res) => {
         return res.status(200).json({
           ok: false,
           code: 'COLAB_ERROR',
-          message: data?.error || `O motor de GPU retornou status ${resp.status}.`,
+          message: data?.error || data?.detail || `O motor de GPU retornou status ${resp.status}.`,
         });
       }
       return res.json({
@@ -572,13 +677,17 @@ app.post('/api/generate-ai-video', async (req, res) => {
         videoDataUrl: data.videoDataUrl,
       });
     } catch (err) {
+      const isTimeout = err?.name === 'AbortError';
       return res.status(200).json({
         ok: false,
-        code: 'COLAB_UNREACHABLE',
-        message:
-          'O motor de GPU não respondeu agora. Ele pode ter sido desconectado temporariamente — tente novamente em instantes.',
+        code: isTimeout ? 'COLAB_TIMEOUT' : 'COLAB_UNREACHABLE',
+        message: isTimeout
+          ? 'A geração na GPU excedeu o tempo limite (4 min). Tente novamente com um prompt menor ou aguarde a fila esvaziar.'
+          : 'O motor de GPU não respondeu agora. Ele pode ter sido desconectado temporariamente — tente novamente em instantes.',
         detail: err?.message || String(err),
       });
+    } finally {
+      clearTimeout(timer);
     }
   }
 
