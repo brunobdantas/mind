@@ -8,6 +8,7 @@ export interface UploadedPhoto {
   id: string;
   name: string;
   previewUrl: string;
+  aiDataUrl?: string;
   frameDataUrl: string;
   thumbnailDataUrl: string;
 }

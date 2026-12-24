@@ -393,6 +393,7 @@ export default function App() {
           id: `ref-${item.id}-${Date.now()}`,
           name: item.title || 'Referência de Cenário',
           previewUrl: data.dataUrl,
+          aiDataUrl: data.dataUrl,
           frameDataUrl,
           thumbnailDataUrl,
         },
@@ -461,7 +462,11 @@ export default function App() {
     setIsComposingScene(true);
     setStatusMessage('Etapa 1: Colocando a pessoa da foto dentro do cenário do prompt (Qwen-Image-Edit / FLUX)...');
     try {
-      const sceneUrl = await requestComposedScene(photos[0].frameDataUrl, prompt.trim(), idToken);
+      const sceneUrl = await requestComposedScene(
+        photos[0].aiDataUrl || photos[0].frameDataUrl,
+        prompt.trim(),
+        idToken
+      );
       if (sceneUrl) {
         setComposedSceneUrl(sceneUrl);
         setStatusMessage('Cena (Quadro 1) pronta! Agora clique em "Criar Vídeo Agora" para animar com áudio.');
@@ -572,14 +577,15 @@ export default function App() {
       if (engine !== 'studio-local' && aiIdToken) {
         const modelLabel =
           engine === 'colab-gpu'
-            ? 'Google Colab GPU (LTX-Video)'
+            ? 'Mind IA HD (Wan 2.2 · Colab GPU)'
             : engine === 'hf-wan-22'
               ? 'Wan 2.2 14B (ZeroGPU)'
               : 'Lightricks LTX-2.5 (ZeroGPU)';
         const clipCount = Math.max(1, Math.min(4, Math.round(durationSec / 5)));
         const scenePrompts = splitPromptIntoScenes(prompt.trim(), clipCount);
 
-        let initialSceneFrame = photos[0].frameDataUrl;
+        const firstPhotoHd = photos[0].aiDataUrl || photos[0].frameDataUrl;
+        let initialSceneFrame = firstPhotoHd;
         if (directorMode && engine !== 'colab-gpu') {
           if (composedSceneUrl) {
             initialSceneFrame = composedSceneUrl;
@@ -589,7 +595,7 @@ export default function App() {
             );
             setProgress(10);
             const composed = await requestComposedScene(
-              photos[0].frameDataUrl,
+              firstPhotoHd,
               prompt.trim(),
               aiIdToken
             );
@@ -618,12 +624,12 @@ export default function App() {
             i === 0
               ? initialSceneFrame
               : !(directorMode && engine !== 'colab-gpu') && i < photos.length
-                ? photos[i].frameDataUrl
+                ? photos[i].aiDataUrl || photos[i].frameDataUrl
                 : nextStartFrame;
 
           const lastImageForClip =
             !directorMode && engine === 'hf-wan-22' && i + 1 < photos.length && clipCount === 1
-              ? photos[photos.length - 1].frameDataUrl
+              ? photos[photos.length - 1].aiDataUrl || photos[photos.length - 1].frameDataUrl
               : '';
 
           setStatusMessage(

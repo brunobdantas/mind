@@ -22,7 +22,7 @@ const adminAuth = getAuth(adminApp);
 const adminDb = getFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
 
 const app = express();
-app.use(express.json({ limit: '16mb' }));
+app.use(express.json({ limit: '24mb' }));
 
 async function verifyIdTokenMiddleware(req, res, next) {
   const authHeader = req.headers.authorization || '';
@@ -428,7 +428,44 @@ app.post('/api/compose-scene', verifyIdTokenMiddleware, composeSceneRateLimiter,
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'brunobdantas@gmail.com').trim().toLowerCase();
 const GPU_CONFIG_COLLECTION = 'app_config';
 const GPU_CONFIG_DOC_ID = 'gpu_backend';
-const COLAB_GENERATE_TIMEOUT_MS = 240_000;
+const COLAB_GENERATE_TIMEOUT_MS = 285_000;
+
+async function enhancePromptForRealism(rawPrompt) {
+  const clean = String(rawPrompt || '').trim().slice(0, 1500);
+  if (!clean) return clean;
+
+  let englishPrompt = clean;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const resp = await fetch(
+      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=${encodeURIComponent(clean)}`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timer);
+    if (resp.ok) {
+      const data = await resp.json();
+      if (Array.isArray(data?.[0])) {
+        const translated = data[0]
+          .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+          .join('')
+          .trim();
+        if (translated.length >= 3) {
+          englishPrompt = translated;
+        }
+      }
+    }
+  } catch {
+    // Fallback gracefully to original prompt if translation endpoint is unavailable
+  }
+
+  const realismSuffix =
+    'Photorealistic live-action footage, natural human skin texture and realistic anatomy, smooth fluid cinematic motion, consistent natural lighting, sharp focus, 24fps cinema camera.';
+  if (/photorealistic|live-action/i.test(englishPrompt)) {
+    return englishPrompt.slice(0, 1800);
+  }
+  return `${englishPrompt}. ${realismSuffix}`.slice(0, 1800);
+}
 
 function verifyAdminMiddleware(req, res, next) {
   return verifyIdTokenMiddleware(req, res, () => {
@@ -645,6 +682,7 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
           'O motor de IA principal está offline no momento. O administrador precisa ativar a GPU no painel Admin (ou você pode usar o modo avançado com token próprio).',
       });
     }
+    const enhancedPrompt = await enhancePromptForRealism(cleanPrompt);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), COLAB_GENERATE_TIMEOUT_MS);
     try {
@@ -658,7 +696,7 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
         signal: controller.signal,
         body: JSON.stringify({
           imageDataUrl,
-          prompt: cleanPrompt,
+          prompt: enhancedPrompt,
           aspectRatio,
           durationSec: Math.max(3, Math.min(5, Math.round(Number(durationSec) || 5))),
         }),
@@ -673,8 +711,9 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
       }
       return res.json({
         ok: true,
-        modelId: data.modelId || 'Mind IA GPU',
+        modelId: data.modelId || 'Mind IA HD (Wan 2.2)',
         videoDataUrl: data.videoDataUrl,
+        enhancedPrompt,
       });
     } catch (err) {
       const isTimeout = err?.name === 'AbortError';
@@ -682,7 +721,7 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
         ok: false,
         code: isTimeout ? 'COLAB_TIMEOUT' : 'COLAB_UNREACHABLE',
         message: isTimeout
-          ? 'A geração na GPU excedeu o tempo limite (4 min). Tente novamente com um prompt menor ou aguarde a fila esvaziar.'
+          ? 'A geração na GPU excedeu o tempo limite (4 min 45s). Tente novamente em instantes.'
           : 'O motor de GPU não respondeu agora. Ele pode ter sido desconectado temporariamente — tente novamente em instantes.',
         detail: err?.message || String(err),
       });

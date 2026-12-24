@@ -54,12 +54,14 @@ export async function compressDataUrl(
 export async function preparePhotoItem(file: File): Promise<UploadedPhoto> {
   const previewUrl = URL.createObjectURL(file);
   const img = await loadImage(previewUrl);
+  const aiDataUrl = compressImageToDataUrl(img, 1280, 0.92);
   const frameDataUrl = compressImageWithinLimit(img, 640, 0.72, 118000);
   const thumbnailDataUrl = compressImageWithinLimit(img, 420, 0.68, 195000);
   return {
     id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     name: file.name,
     previewUrl,
+    aiDataUrl,
     frameDataUrl,
     thumbnailDataUrl,
   };
