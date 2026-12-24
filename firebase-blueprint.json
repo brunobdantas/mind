@@ -1,0 +1,135 @@
+{
+  "entities": {
+    "VideoProject": {
+      "title": "Video Project",
+      "description": "A user-created photo-to-video project saved in the personal gallery.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the video owner",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "description": "Short title for the video project",
+          "maxLength": 120
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Creative prompt describing motion, lighting, and mood",
+          "maxLength": 5000
+        },
+        "engine": {
+          "type": "string",
+          "description": "Video generation engine used",
+          "pattern": "^(studio-local|hf-ltx-video|hf-wan-22|colab-gpu)$"
+        },
+        "aspectRatio": {
+          "type": "string",
+          "description": "Output video aspect ratio",
+          "pattern": "^(16:9|9:16|1:1)$"
+        },
+        "motionStyle": {
+          "type": "string",
+          "description": "Camera motion preset",
+          "pattern": "^(cinematic|dynamic|dramatic|editorial)$"
+        },
+        "colorGrade": {
+          "type": "string",
+          "description": "Visual color grade applied",
+          "pattern": "^(auto|golden|neon|vintage|noir|vibrant|clean)$"
+        },
+        "durationSec": {
+          "type": "number",
+          "description": "Video duration in seconds (3 to 24)"
+        },
+        "photoCount": {
+          "type": "number",
+          "description": "Number of source photos used (1 to 6)"
+        },
+        "thumbnailDataUrl": {
+          "type": "string",
+          "description": "Compressed JPEG data URL thumbnail",
+          "maxLength": 200000
+        },
+        "storyboardFrames": {
+          "type": "array",
+          "description": "Up to 6 compressed JPEG preview frames for re-rendering",
+          "items": {
+            "type": "string",
+            "maxLength": 120000
+          }
+        },
+        "showCaption": {
+          "type": "boolean",
+          "description": "Whether subtle prompt title overlay is enabled"
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO 8601 creation timestamp",
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO 8601 last update timestamp",
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "prompt",
+        "engine",
+        "aspectRatio",
+        "motionStyle",
+        "colorGrade",
+        "durationSec",
+        "photoCount",
+        "thumbnailDataUrl",
+        "storyboardFrames",
+        "showCaption",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AppConfig": {
+      "title": "App Configuration",
+      "description": "Server-owned GPU backend configuration managed exclusively by backend Admin SDK.",
+      "type": "object",
+      "properties": {
+        "colabUrl": {
+          "type": "string",
+          "description": "Active HTTPS tunnel URL for admin GPU worker",
+          "maxLength": 256
+        },
+        "gpuLabel": {
+          "type": "string",
+          "description": "Human-readable GPU status label",
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO 8601 timestamp of last update",
+          "maxLength": 40
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Admin email that updated the config",
+          "maxLength": 254
+        }
+      },
+      "required": ["colabUrl", "gpuLabel", "updatedAt", "updatedBy"]
+    }
+  },
+  "firestore": {
+    "/videos/{videoId}": {
+      "schema": "VideoProject",
+      "description": "User-owned saved photo-to-video projects"
+    },
+    "/app_config/{configId}": {
+      "schema": "AppConfig",
+      "description": "Server-only application configuration (denied to all client SDK reads/writes)"
+    }
+  }
+}

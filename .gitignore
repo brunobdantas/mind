@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+.env.*
+.npm/
+.cache/
+.turbo/
+coverage/
+upload/
+*.log
+*.map
+*.tsbuildinfo
+.DS_Store

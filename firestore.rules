@@ -1,0 +1,146 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// Collection videos (ID: auto-generated) -> fields:
+//   ownerId: string (required, immutable, 1..128 chars, equals request.auth.uid on create)
+//   title: string (required, 1..120 chars)
+//   prompt: string (required, 3..5000 chars)
+//   engine: string (required, enum: 'studio-local' | 'hf-ltx-video' | 'hf-wan-22' | 'colab-gpu')
+//   aspectRatio: string (required, enum: '16:9' | '9:16' | '1:1')
+//   motionStyle: string (required, enum: 'cinematic' | 'dynamic' | 'dramatic' | 'editorial')
+//   colorGrade: string (required, enum: 'auto' | 'golden' | 'neon' | 'vintage' | 'noir' | 'vibrant' | 'clean')
+//   durationSec: number (required, 3..24)
+//   photoCount: number (required, 1..6, matches storyboardFrames.size())
+//   thumbnailDataUrl: string (required, 1..200000 chars, data:image/ base64 URI)
+//   storyboardFrames: list<string> (required, 1..6 items)
+//   showCaption: bool (required)
+//   createdAt: string (required, immutable, 10..40 chars ISO 8601)
+//   updatedAt: string (required, 10..40 chars ISO 8601)
+//
+// Access Matrix:
+// Collection videos ->
+//   get, list: authenticated owner only (resource.data.ownerId == request.auth.uid)
+//   create: authenticated owner only (request.resource.data.ownerId == request.auth.uid) + isValidVideoProject
+//   update: authenticated owner only (resource.data.ownerId == request.auth.uid) + immutable ownerId/createdAt + isValidVideoProject
+//   delete: authenticated owner only (resource.data.ownerId == request.auth.uid)
+// All other paths: denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidImageDataUrl(val, maxLen) {
+      return val is string
+        && val.size() >= 22
+        && val.size() <= maxLen
+        && val.matches("^data:image/[a-zA-Z0-9.+_-]+;base64,[A-Za-z0-9+/=]+$");
+    }
+
+    function isValidVideoProject(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'title',
+          'prompt',
+          'engine',
+          'aspectRatio',
+          'motionStyle',
+          'colorGrade',
+          'durationSec',
+          'photoCount',
+          'thumbnailDataUrl',
+          'storyboardFrames',
+          'showCaption',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'title',
+          'prompt',
+          'engine',
+          'aspectRatio',
+          'motionStyle',
+          'colorGrade',
+          'durationSec',
+          'photoCount',
+          'thumbnailDataUrl',
+          'storyboardFrames',
+          'showCaption',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.prompt is string
+        && data.prompt.size() >= 3
+        && data.prompt.size() <= 5000
+        && data.engine is string
+        && data.engine in ['studio-local', 'hf-ltx-video', 'hf-wan-22', 'colab-gpu']
+        && data.aspectRatio is string
+        && data.aspectRatio in ['16:9', '9:16', '1:1']
+        && data.motionStyle is string
+        && data.motionStyle in ['cinematic', 'dynamic', 'dramatic', 'editorial']
+        && data.colorGrade is string
+        && data.colorGrade in ['auto', 'golden', 'neon', 'vintage', 'noir', 'vibrant', 'clean']
+        && data.durationSec is number
+        && data.durationSec >= 3
+        && data.durationSec <= 24
+        && data.photoCount is number
+        && data.photoCount >= 1
+        && data.photoCount <= 6
+        && isValidImageDataUrl(data.thumbnailDataUrl, 200000)
+        && data.storyboardFrames is list
+        && data.storyboardFrames.size() >= 1
+        && data.storyboardFrames.size() <= 6
+        && data.storyboardFrames.size() == data.photoCount
+        && isValidImageDataUrl(data.storyboardFrames[0], 120000)
+        && (data.storyboardFrames.size() < 2 || isValidImageDataUrl(data.storyboardFrames[1], 120000))
+        && (data.storyboardFrames.size() < 3 || isValidImageDataUrl(data.storyboardFrames[2], 120000))
+        && (data.storyboardFrames.size() < 4 || isValidImageDataUrl(data.storyboardFrames[3], 120000))
+        && (data.storyboardFrames.size() < 5 || isValidImageDataUrl(data.storyboardFrames[4], 120000))
+        && (data.storyboardFrames.size() < 6 || isValidImageDataUrl(data.storyboardFrames[5], 120000))
+        && data.showCaption is bool
+        && data.createdAt is string
+        && data.createdAt.size() >= 10
+        && data.createdAt.size() <= 40
+        && data.updatedAt is string
+        && data.updatedAt.size() >= 10
+        && data.updatedAt.size() <= 40;
+    }
+
+    match /videos/{videoId} {
+      allow get, list: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidVideoProject(request.resource.data);
+
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidVideoProject(request.resource.data);
+
+      allow delete: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /app_config/{configId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

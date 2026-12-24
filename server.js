@@ -1,0 +1,777 @@
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Client, handle_file } from '@gradio/client';
+import { initializeApp as initializeAdminApp, getApps } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { getFirestore } from 'firebase-admin/firestore';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const firebaseConfigPath = path.join(__dirname, 'firebase-applet-config.json');
+const firebaseConfig = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf8'));
+
+const adminApp =
+  getApps().length > 0
+    ? getApps()[0]
+    : initializeAdminApp({ projectId: firebaseConfig.projectId });
+
+const adminAuth = getAuth(adminApp);
+const adminDb = getFirestore(adminApp, firebaseConfig.firestoreDatabaseId);
+
+const app = express();
+app.use(express.json({ limit: '16mb' }));
+
+async function verifyIdTokenMiddleware(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Token de autenticação ausente.' });
+  }
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken) {
+    return res.status(401).json({ error: 'Token de autenticação inválido.' });
+  }
+  try {
+    const decoded = await adminAuth.verifyIdToken(idToken);
+    req.user = decoded;
+    return next();
+  } catch (err) {
+    console.error('Auth verification error:', err?.message || err);
+    return res.status(401).json({ error: 'Sessão inválida ou expirada. Faça login novamente.' });
+  }
+}
+
+function dataUrlToBlob(dataUrl) {
+  const match = String(dataUrl).match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) {
+    throw new Error('Formato de imagem inválido.');
+  }
+  const mime = match[1];
+  const buffer = Buffer.from(match[2], 'base64');
+  return new Blob([buffer], { type: mime });
+}
+
+function getLtxDimensions(aspectRatio) {
+  switch (aspectRatio) {
+    case '9:16':
+      return { width: 512, height: 896 };
+    case '1:1':
+      return { width: 640, height: 640 };
+    case '16:9':
+    default:
+      return { width: 896, height: 512 };
+  }
+}
+
+function extractVideoUrlFromGradio(data) {
+  if (!Array.isArray(data)) return null;
+  for (const item of data) {
+    if (!item) continue;
+    if (typeof item === 'string' && /^https?:\/\//.test(item)) return item;
+    if (typeof item === 'object') {
+      if (item.video && typeof item.video === 'object' && item.video.url) {
+        return item.video.url;
+      }
+      if (typeof item.url === 'string' && /^https?:\/\//.test(item.url)) {
+        return item.url;
+      }
+      if (typeof item.video === 'string' && /^https?:\/\//.test(item.video)) {
+        return item.video;
+      }
+    }
+  }
+  return null;
+}
+
+async function fetchVideoAsDataUrl(videoUrl, hfToken) {
+  const headers = hfToken ? { Authorization: `Bearer ${hfToken}` } : {};
+  const resp = await fetch(videoUrl, { headers });
+  if (!resp.ok) {
+    throw new Error(`Falha ao baixar o vídeo gerado (${resp.status}).`);
+  }
+  const contentType = resp.headers.get('content-type') || 'video/mp4';
+  const arrayBuf = await resp.arrayBuffer();
+  const base64 = Buffer.from(arrayBuf).toString('base64');
+  return `data:${contentType.split(';')[0]};base64,${base64}`;
+}
+
+function formatZeroGpuError(err, modelLabel) {
+  const raw = err?.message || err?.title || String(err || '');
+  const lower = raw.toLowerCase();
+
+  if (lower.includes('zerogpu') || lower.includes('quota') || lower.includes('limit')) {
+    const quotaMatch = raw.match(/\([^)]*requested[^)]*\)|Try again in [0-9:]+/gi);
+    const extra = quotaMatch ? ` (${quotaMatch.join(' · ')})` : '';
+    return {
+      code: 'ZEROGPU_QUOTA',
+      message: `Cota gratuita de GPU (ZeroGPU) insuficiente para esta chamada${extra}. Use um token gratuito do Hugging Face (tipo Read) com cota disponível ou aguarde a renovação diária.`,
+      detail: raw.slice(0, 300),
+    };
+  }
+  if (lower.includes('401') || lower.includes('unauthorized') || lower.includes('invalid token')) {
+    return {
+      code: 'INVALID_TOKEN',
+      message:
+        'O token do Hugging Face informado parece inválido. Gere um token gratuito do tipo "Read" em huggingface.co/settings/tokens e tente novamente.',
+      detail: raw.slice(0, 300),
+    };
+  }
+  return {
+    code: 'SPACE_ERROR',
+    message: `O Space gratuito ${modelLabel} retornou um erro ou está temporariamente sobrecarregado. Tente trocar entre LTX-2.5 e Wan 2.2 ou tentar novamente em instantes.`,
+    detail: raw.slice(0, 300),
+  };
+}
+
+function extractImageUrlFromGradio(data) {
+  if (!Array.isArray(data)) return null;
+  for (const item of data) {
+    if (!item) continue;
+    if (typeof item === 'string' && /^https?:\/\//.test(item)) return item;
+    if (typeof item === 'object') {
+      if (typeof item.url === 'string' && /^https?:\/\//.test(item.url)) {
+        return item.url;
+      }
+      if (item.image && typeof item.image === 'object' && item.image.url) {
+        return item.image.url;
+      }
+    }
+  }
+  return null;
+}
+
+async function fetchMediaAsDataUrl(mediaUrl, hfToken, fallbackMime = 'image/jpeg') {
+  const headers = hfToken ? { Authorization: `Bearer ${hfToken}` } : {};
+  const resp = await fetch(mediaUrl, { headers });
+  if (!resp.ok) {
+    throw new Error(`Falha ao baixar mídia gerada (${resp.status}).`);
+  }
+  const contentType = (resp.headers.get('content-type') || fallbackMime).split(';')[0];
+  const arrayBuf = await resp.arrayBuffer();
+  const base64 = Buffer.from(arrayBuf).toString('base64');
+  return `data:${contentType};base64,${base64}`;
+}
+
+function extractYouTubeId(input) {
+  const str = String(input || '').trim();
+  const match = str.match(
+    /(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/
+  );
+  return match ? match[1] : null;
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, database: firebaseConfig.firestoreDatabaseId });
+});
+
+app.get('/api/search-scene-references', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (q.length < 2) {
+    return res.status(400).json({ ok: false, error: 'Digite um termo ou cole um link do YouTube.' });
+  }
+
+  try {
+    const ytId = extractYouTubeId(q);
+    if (ytId) {
+      let title = 'Referência do YouTube';
+      try {
+        const oembed = await fetch(
+          `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${ytId}`)}&format=json`
+        );
+        if (oembed.ok) {
+          const meta = await oembed.json();
+          if (meta?.title) title = meta.title;
+        }
+      } catch {
+        // ignore oembed failure
+      }
+      return res.json({
+        ok: true,
+        items: [
+          {
+            id: `yt-${ytId}`,
+            title,
+            thumbUrl: `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`,
+            source: 'YouTube',
+          },
+        ],
+      });
+    }
+
+    // Primary keyword search: Openverse official public API (no key required)
+    try {
+      const ovResp = await fetch(
+        `https://api.openverse.org/v1/images/?q=${encodeURIComponent(q)}&page_size=6`,
+        { headers: { 'User-Agent': 'MindVideoApp/1.0 (https://mind-video.cloud.run)' } }
+      );
+      if (ovResp.ok) {
+        const ovData = await ovResp.json();
+        const ovItems = (ovData?.results || [])
+          .filter((r) => typeof r?.thumbnail === 'string' && /^https:\/\/api\.openverse\.org\/v1\/images\/.+\/thumb\/?$/i.test(r.thumbnail))
+          .slice(0, 6)
+          .map((r) => ({
+            id: `ov-${r.id}`,
+            title: String(r.title || q).slice(0, 80),
+            thumbUrl: r.thumbnail,
+            source: 'Openverse',
+          }));
+        if (ovItems.length > 0) {
+          return res.json({ ok: true, items: ovItems });
+        }
+      }
+    } catch {
+      // fall through to Wikimedia Commons
+    }
+
+    const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+      q
+    )}&gsrnamespace=6&gsrlimit=8&prop=imageinfo&iiprop=url&iiurlwidth=640&format=json&origin=*`;
+
+    const wikiResp = await fetch(wikiUrl, {
+      headers: { 'User-Agent': 'MindVideoApp/1.0 (https://mind-video.cloud.run)' },
+    });
+    if (!wikiResp.ok) {
+      return res.json({ ok: true, items: [] });
+    }
+    const wikiData = await wikiResp.json();
+    const pages = Object.values(wikiData?.query?.pages || {});
+    const items = pages
+      .map((p) => {
+        const info = Array.isArray(p.imageinfo) ? p.imageinfo[0] : null;
+        const thumbUrl = info?.thumburl || info?.url || '';
+        if (!thumbUrl || !/^https:\/\/upload\.wikimedia\.org\//.test(thumbUrl)) return null;
+        if (!/\.(jpe?g|png|webp)(\?|$)/i.test(thumbUrl)) return null;
+        return {
+          id: String(p.pageid),
+          title: String(p.title || '').replace(/^File:/, '').replace(/\.[^.]+$/, ''),
+          thumbUrl,
+          source: 'Wikimedia Commons',
+        };
+      })
+      .filter(Boolean)
+      .slice(0, 6);
+
+    return res.json({ ok: true, items });
+  } catch (err) {
+    console.error('Reference search error:', err?.message || err);
+    return res.status(200).json({ ok: false, items: [], error: 'Falha ao buscar referências agora.' });
+  }
+});
+
+app.post('/api/fetch-reference-image', async (req, res) => {
+  const url = String(req.body?.url || '').trim();
+  const allowed =
+    /^https:\/\/i\.ytimg\.com\/vi\/[a-zA-Z0-9_-]{11}\/[a-z0-9_]+\.jpg$/i.test(url) ||
+    /^https:\/\/api\.openverse\.org\/v1\/images\/[a-zA-Z0-9-]+\/thumb\/?$/i.test(url) ||
+    /^https:\/\/upload\.wikimedia\.org\/wikipedia\/commons\/.+$/i.test(url);
+
+  if (!allowed) {
+    return res.status(400).json({ ok: false, error: 'URL de referência não permitida.' });
+  }
+
+  try {
+    const dataUrl = await fetchMediaAsDataUrl(url, '', 'image/jpeg');
+    return res.json({ ok: true, dataUrl });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Erro ao carregar imagem.' });
+  }
+});
+
+app.post('/api/compose-scene', async (req, res) => {
+  const { prompt = '', imageDataUrl = '', hfToken = '' } = req.body || {};
+
+  if (!prompt || typeof prompt !== 'string' || prompt.trim().length < 3) {
+    return res.status(400).json({ ok: false, error: 'Informe um prompt para compor a cena.' });
+  }
+  if (!imageDataUrl || typeof imageDataUrl !== 'string' || !imageDataUrl.startsWith('data:image/')) {
+    return res.status(400).json({ ok: false, error: 'Envie uma foto válida da pessoa.' });
+  }
+
+  const cleanToken = typeof hfToken === 'string' ? hfToken.trim() : '';
+  const clientOpts = cleanToken ? { token: cleanToken } : undefined;
+  const imageBlob = dataUrlToBlob(imageDataUrl);
+
+  // Use only the opening scene (first paragraph) for Frame 1 so the image model
+  // does not mix opening and ending gestures (preventing extra limbs/artifacts).
+  const openingScene =
+    prompt
+      .trim()
+      .split(/\n{2,}/)[0]
+      .trim()
+      .slice(0, 900) || prompt.trim().slice(0, 900);
+
+  const scenePrompt = `Place the exact person from the input photo (preserving their exact face, features, hair, age, and clothing) naturally into this single opening scene, realistic human anatomy, natural hands, cinematic studio lighting, widescreen camera framing: ${openingScene}`;
+
+  // Primary: Qwen-Image-Edit-Fast (lowest ZeroGPU quota reservation, fast 8-step)
+  try {
+    const client = await Client.connect('multimodalart/Qwen-Image-Edit-Fast', clientOpts);
+    const result = await client.predict('/infer', {
+      image: handle_file(imageBlob),
+      prompt: scenePrompt,
+      seed: Math.floor(Math.random() * 1000000),
+      randomize_seed: true,
+      true_guidance_scale: 1,
+      num_inference_steps: 8,
+      rewrite_prompt: true,
+    });
+
+    const imgUrl = extractImageUrlFromGradio(result?.data);
+    if (!imgUrl) throw new Error('Qwen-Image-Edit-Fast não retornou imagem.');
+    const sceneImageDataUrl = await fetchMediaAsDataUrl(imgUrl, cleanToken, 'image/png');
+    return res.json({
+      ok: true,
+      modelId: 'Qwen-Image-Edit Fast',
+      sceneImageDataUrl,
+    });
+  } catch (primaryErr) {
+    const formatted = formatZeroGpuError(primaryErr, 'Qwen-Image-Edit-Fast');
+    if (formatted.code === 'ZEROGPU_QUOTA' || formatted.code === 'INVALID_TOKEN') {
+      return res.status(200).json({ ok: false, modelId: 'Qwen-Image-Edit Fast', ...formatted });
+    }
+
+    // Backup: FLUX.1-Kontext-Dev
+    try {
+      const fluxClient = await Client.connect('black-forest-labs/FLUX.1-Kontext-Dev', clientOpts);
+      const fluxRes = await fluxClient.predict('/infer', {
+        input_image: handle_file(imageBlob),
+        prompt: scenePrompt,
+        seed: Math.floor(Math.random() * 1000000),
+        randomize_seed: true,
+        guidance_scale: 2.5,
+        steps: 24,
+      });
+
+      const fluxUrl = extractImageUrlFromGradio(fluxRes?.data);
+      if (fluxUrl) {
+        const sceneImageDataUrl = await fetchMediaAsDataUrl(fluxUrl, cleanToken, 'image/png');
+        return res.json({
+          ok: true,
+          modelId: 'FLUX.1 Kontext',
+          sceneImageDataUrl,
+        });
+      }
+    } catch (backupErr) {
+      const backupFormatted = formatZeroGpuError(backupErr, 'FLUX.1-Kontext-Dev');
+      return res.status(200).json({ ok: false, modelId: 'FLUX.1 Kontext', ...backupFormatted });
+    }
+
+    return res.status(200).json({ ok: false, modelId: 'Qwen-Image-Edit Fast', ...formatted });
+  }
+});
+
+const ADMIN_EMAIL = 'brunobdantas@gmail.com';
+const GPU_CONFIG_COLLECTION = 'app_config';
+const GPU_CONFIG_DOC_ID = 'gpu_backend';
+
+function verifyAdminMiddleware(req, res, next) {
+  return verifyIdTokenMiddleware(req, res, () => {
+    if (req.user?.email !== ADMIN_EMAIL || req.user?.email_verified !== true) {
+      return res.status(403).json({ ok: false, error: 'Acesso restrito ao administrador.' });
+    }
+    return next();
+  });
+}
+
+async function getStoredGpuConfig() {
+  try {
+    const snap = await adminDb.collection(GPU_CONFIG_COLLECTION).doc(GPU_CONFIG_DOC_ID).get();
+    if (!snap.exists) return { colabUrl: '', gpuLabel: '', updatedAt: '' };
+    const data = snap.data() || {};
+    return {
+      colabUrl: typeof data.colabUrl === 'string' ? data.colabUrl : '',
+      gpuLabel: typeof data.gpuLabel === 'string' ? data.gpuLabel : '',
+      updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : '',
+    };
+  } catch (err) {
+    console.error('Failed reading GPU config:', err?.message || err);
+    return { colabUrl: '', gpuLabel: '', updatedAt: '' };
+  }
+}
+
+function isAllowedColabUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host.endsWith('.trycloudflare.com') ||
+      host.endsWith('.ngrok-free.app') ||
+      host.endsWith('.ngrok.io')
+    );
+  } catch {
+    return false;
+  }
+}
+
+app.get('/api/colab-notebook', (_req, res) => {
+  const nbPath = path.join(__dirname, 'mind-colab-gpu.ipynb');
+  res.download(nbPath, 'mind-colab-gpu.ipynb');
+});
+
+// Public status (never leaks the Colab URL)
+app.get('/api/gpu-status', async (_req, res) => {
+  const cfg = await getStoredGpuConfig();
+  return res.json({
+    ok: true,
+    configured: Boolean(cfg.colabUrl && isAllowedColabUrl(cfg.colabUrl)),
+    gpuLabel: cfg.gpuLabel || '',
+    updatedAt: cfg.updatedAt || '',
+  });
+});
+
+app.get('/api/admin/gpu-config', verifyAdminMiddleware, async (_req, res) => {
+  const cfg = await getStoredGpuConfig();
+  return res.json({ ok: true, ...cfg });
+});
+
+app.post('/api/admin/gpu-config', verifyAdminMiddleware, async (req, res) => {
+  const rawUrl = String(req.body?.colabUrl || '').trim().replace(/\/+$/, '');
+  const nowIso = new Date().toISOString();
+
+  if (!rawUrl) {
+    await adminDb.collection(GPU_CONFIG_COLLECTION).doc(GPU_CONFIG_DOC_ID).set({
+      colabUrl: '',
+      gpuLabel: '',
+      updatedAt: nowIso,
+      updatedBy: req.user.email,
+    });
+    return res.json({ ok: true, colabUrl: '', gpuLabel: '', updatedAt: nowIso });
+  }
+
+  if (!isAllowedColabUrl(rawUrl)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'URL inválida. Cole o link https://...trycloudflare.com (ou ngrok) gerado no Colab.',
+    });
+  }
+
+  let gpuLabel = 'GPU Conectada';
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    const resp = await fetch(`${rawUrl}/health`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!resp.ok) {
+      return res.status(200).json({
+        ok: false,
+        error: `O servidor Colab retornou status ${resp.status}. Verifique se a Célula 3 está rodando.`,
+      });
+    }
+    const health = await resp.json();
+    if (!health?.ok) {
+      return res.status(200).json({
+        ok: false,
+        error: 'O servidor Colab respondeu, mas não confirmou prontidão.',
+      });
+    }
+    gpuLabel = health.gpu ? `${health.gpu} (${health.model || 'LTX-Video'})` : 'Colab GPU';
+  } catch (err) {
+    return res.status(200).json({
+      ok: false,
+      error: 'Não foi possível conectar ao Colab. Verifique se a Célula 3 está em execução.',
+      detail: err?.message || String(err),
+    });
+  }
+
+  await adminDb.collection(GPU_CONFIG_COLLECTION).doc(GPU_CONFIG_DOC_ID).set({
+    colabUrl: rawUrl,
+    gpuLabel,
+    updatedAt: nowIso,
+    updatedBy: req.user.email,
+  });
+
+  return res.json({ ok: true, colabUrl: rawUrl, gpuLabel, updatedAt: nowIso });
+});
+
+app.post('/api/colab-health', verifyAdminMiddleware, async (req, res) => {
+  const colabUrl = String(req.body?.colabUrl || '').trim().replace(/\/+$/, '');
+  if (!isAllowedColabUrl(colabUrl)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'URL inválida. Cole o link https://...trycloudflare.com (ou ngrok) gerado no Colab.',
+    });
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    const resp = await fetch(`${colabUrl}/health`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!resp.ok) {
+      return res.status(200).json({ ok: false, error: `Colab retornou status ${resp.status}.` });
+    }
+    const data = await resp.json();
+    return res.json({ ok: Boolean(data?.ok), gpu: data?.gpu || 'GPU', model: data?.model || '' });
+  } catch (err) {
+    return res.status(200).json({
+      ok: false,
+      error: 'Não foi possível conectar ao Colab. Verifique se a Célula 3 está rodando.',
+      detail: err?.message || String(err),
+    });
+  }
+});
+
+app.post('/api/generate-ai-video', async (req, res) => {
+  const {
+    prompt = '',
+    imageDataUrl = '',
+    lastImageDataUrl = '',
+    engine = 'colab-gpu',
+    aspectRatio = '16:9',
+    durationSec = 5,
+    hfToken = '',
+    colabUrl = '',
+  } = req.body || {};
+
+  if (!prompt || typeof prompt !== 'string' || prompt.trim().length < 3) {
+    return res.status(400).json({ ok: false, error: 'Informe um prompt com pelo menos 3 caracteres.' });
+  }
+  if (!imageDataUrl || typeof imageDataUrl !== 'string' || !imageDataUrl.startsWith('data:image/')) {
+    return res.status(400).json({ ok: false, error: 'Envie ao menos uma foto válida.' });
+  }
+
+  const cleanPrompt = prompt.trim().slice(0, 5000);
+
+  if (engine === 'colab-gpu') {
+    let targetColabUrl = String(colabUrl || '').trim().replace(/\/+$/, '');
+    if (!targetColabUrl) {
+      const stored = await getStoredGpuConfig();
+      targetColabUrl = stored.colabUrl.trim().replace(/\/+$/, '');
+    }
+    if (!isAllowedColabUrl(targetColabUrl)) {
+      return res.status(200).json({
+        ok: false,
+        code: 'GPU_OFFLINE',
+        message:
+          'O motor de IA principal está offline no momento. O administrador precisa ativar a GPU no painel Admin (ou você pode usar o modo avançado com token próprio).',
+      });
+    }
+    try {
+      const resp = await fetch(`${targetColabUrl}/generate-video`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageDataUrl,
+          prompt: cleanPrompt,
+          aspectRatio,
+          durationSec: Math.max(3, Math.min(5, Math.round(Number(durationSec) || 5))),
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data?.ok || !data?.videoDataUrl) {
+        return res.status(200).json({
+          ok: false,
+          code: 'COLAB_ERROR',
+          message: data?.error || `O motor de GPU retornou status ${resp.status}.`,
+        });
+      }
+      return res.json({
+        ok: true,
+        modelId: data.modelId || 'Mind IA GPU',
+        videoDataUrl: data.videoDataUrl,
+      });
+    } catch (err) {
+      return res.status(200).json({
+        ok: false,
+        code: 'COLAB_UNREACHABLE',
+        message:
+          'O motor de GPU não respondeu agora. Ele pode ter sido desconectado temporariamente — tente novamente em instantes.',
+        detail: err?.message || String(err),
+      });
+    }
+  }
+
+  const cleanToken = typeof hfToken === 'string' ? hfToken.trim() : '';
+  const clientOpts = cleanToken ? { token: cleanToken } : undefined;
+  const firstImageBlob = dataUrlToBlob(imageDataUrl);
+
+  if (engine === 'hf-ltx-video') {
+    try {
+      const { width, height } = getLtxDimensions(aspectRatio);
+      const safeDuration = Math.max(2, Math.min(5, Math.round(Number(durationSec) || 4)));
+
+      const client = await Client.connect('Lightricks/LTX-2.5', clientOpts);
+      const result = await client.predict('/run', {
+        prompt: cleanPrompt,
+        image_path: handle_file(firstImageBlob),
+        height,
+        width,
+        duration_s: safeDuration,
+        seed: Math.floor(Math.random() * 1000000),
+        decoder: 'conv',
+        auto_len: false,
+        randomize_seed: true,
+        do_enhance: true,
+      });
+
+      const videoUrl = extractVideoUrlFromGradio(result?.data);
+      if (!videoUrl) {
+        return res.status(200).json({
+          ok: false,
+          code: 'NO_VIDEO_RETURNED',
+          modelId: 'Lightricks/LTX-2.5',
+          message: 'O modelo LTX-2.5 não retornou um arquivo de vídeo nesta tentativa. Tente novamente.',
+        });
+      }
+
+      const enhancedPrompt = typeof result?.data?.[1] === 'string' ? result.data[1] : undefined;
+      let videoDataUrl = videoUrl;
+      try {
+        videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
+      } catch {
+        // Fallback to direct Space file URL if proxy download fails
+        videoDataUrl = videoUrl;
+      }
+
+      return res.json({
+        ok: true,
+        modelId: 'Lightricks/LTX-2.5',
+        videoDataUrl,
+        enhancedPrompt,
+      });
+    } catch (err) {
+      console.error('LTX-2.5 error:', err?.message || err);
+      const formatted = formatZeroGpuError(err, 'Lightricks/LTX-2.5');
+      return res.status(200).json({
+        ok: false,
+        modelId: 'Lightricks/LTX-2.5',
+        ...formatted,
+      });
+    }
+  }
+
+  // Wan 2.2 14B (primary: r3gm/wan2-2-fp8da-aoti-preview with optional last_image; backup: prithivMLmods/Wan2.2-Fast)
+  const safeWanDuration = Math.max(2, Math.min(5, Number(durationSec) || 3.5));
+
+  try {
+    const client = await Client.connect('r3gm/wan2-2-fp8da-aoti-preview', clientOpts);
+    const hasLastImage =
+      typeof lastImageDataUrl === 'string' && lastImageDataUrl.startsWith('data:image/');
+
+    const params = {
+      input_image: handle_file(firstImageBlob),
+      last_image: hasLastImage ? handle_file(dataUrlToBlob(lastImageDataUrl)) : null,
+      prompt: cleanPrompt,
+      steps: 6,
+      negative_prompt:
+        'blurry, static, low quality, distorted face, extra limbs, watermark, text overlay, artifacts, overexposed',
+      duration_seconds: safeWanDuration,
+      guidance_scale: 1,
+      guidance_scale_2: 1,
+      seed: Math.floor(Math.random() * 1000000),
+      randomize_seed: true,
+      quality: 6,
+      scheduler: 'UniPCMultistep',
+      flow_shift: 3,
+      frame_multiplier: '16',
+      video_component: true,
+      safe_mode: true,
+      enable_safety_checker: true,
+    };
+
+    const result = await client.predict('/generate_video', params);
+    const videoUrl = extractVideoUrlFromGradio(result?.data);
+    if (!videoUrl) {
+      throw new Error('Wan 2.2 preview não retornou vídeo.');
+    }
+
+    let videoDataUrl = videoUrl;
+    try {
+      videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
+    } catch {
+      videoDataUrl = videoUrl;
+    }
+
+    return res.json({
+      ok: true,
+      modelId: 'Wan 2.2 14B (r3gm)',
+      videoDataUrl,
+    });
+  } catch (primaryErr) {
+    const primaryFormatted = formatZeroGpuError(primaryErr, 'Wan 2.2 14B');
+    // If quota/token error, don't waste time on backup Space — report immediately
+    if (
+      primaryFormatted.code === 'ZEROGPU_QUOTA' ||
+      primaryFormatted.code === 'INVALID_TOKEN'
+    ) {
+      return res.status(200).json({
+        ok: false,
+        modelId: 'Wan 2.2 14B',
+        ...primaryFormatted,
+      });
+    }
+
+    // Try fast 4-step Wan 2.2 backup Space
+    try {
+      const backupClient = await Client.connect('prithivMLmods/Wan2.2-Fast', clientOpts);
+      const backupRes = await backupClient.predict('/generate_video', {
+        image_b64: imageDataUrl,
+        prompt: cleanPrompt,
+        steps: 4,
+        negative_prompt: 'blurry, static, low quality, distorted, watermark',
+        duration_seconds: safeWanDuration,
+        guidance_scale: 1,
+        guidance_scale_2: 1,
+        seed: Math.floor(Math.random() * 1000000),
+        randomize_seed: true,
+      });
+
+      const backupUrl = extractVideoUrlFromGradio(backupRes?.data);
+      if (backupUrl) {
+        let videoDataUrl = backupUrl;
+        try {
+          videoDataUrl = await fetchVideoAsDataUrl(backupUrl, cleanToken);
+        } catch {
+          videoDataUrl = backupUrl;
+        }
+        return res.json({
+          ok: true,
+          modelId: 'Wan 2.2 14B Fast',
+          videoDataUrl,
+        });
+      }
+    } catch (backupErr) {
+      console.error('Wan 2.2 backup error:', backupErr?.message || backupErr);
+      const backupFormatted = formatZeroGpuError(backupErr, 'Wan 2.2 14B Fast');
+      return res.status(200).json({
+        ok: false,
+        modelId: 'Wan 2.2 14B',
+        ...backupFormatted,
+      });
+    }
+
+    return res.status(200).json({
+      ok: false,
+      modelId: 'Wan 2.2 14B',
+      ...primaryFormatted,
+    });
+  }
+});
+
+app.get('/api/me/summary', verifyIdTokenMiddleware, async (req, res) => {
+  try {
+    const snap = await adminDb
+      .collection('videos')
+      .where('ownerId', '==', req.user.uid)
+      .limit(50)
+      .get();
+    res.json({ uid: req.user.uid, savedCount: snap.size });
+  } catch (err) {
+    console.error('Summary error:', err?.message || err);
+    res.status(500).json({ error: 'Não foi possível carregar o resumo da galeria.' });
+  }
+});
+
+const distDir = path.join(__dirname, 'dist');
+app.use(express.static(distDir));
+app.get('*', (_req, res) => {
+  res.sendFile(path.join(distDir, 'index.html'));
+});
+
+const PORT = Number(process.env.PORT) || 8080;
+const host = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
+
+app.listen(PORT, host, () => {
+  console.log(`Mind server running at http://localhost:${PORT}`);
+});
