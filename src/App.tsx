@@ -140,6 +140,8 @@ export default function App() {
   // Generation state
   const [isGenerating, setIsGenerating] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [etaSeconds, setEtaSeconds] = useState<number | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
@@ -150,6 +152,36 @@ export default function App() {
   const [directorMode, setDirectorMode] = useState<boolean>(true);
   const [composedSceneUrl, setComposedSceneUrl] = useState<string | null>(null);
   const [isComposingScene, setIsComposingScene] = useState<boolean>(false);
+
+  const formatClock = (sec: number): string => {
+    const s = Math.max(0, Math.floor(sec));
+    const mins = Math.floor(s / 60);
+    const rem = s % 60;
+    return `${mins}:${rem.toString().padStart(2, '0')}`;
+  };
+
+  const formatEta = (sec: number | null): string => {
+    if (sec === null || !Number.isFinite(sec)) return 'calculando...';
+    if (sec <= 8) return 'alguns segundos';
+    const rounded = Math.ceil(sec / 5) * 5;
+    if (rounded < 60) return `~${rounded}s`;
+    const mins = Math.floor(rounded / 60);
+    const rem = rounded % 60;
+    return rem > 0 ? `~${mins} min ${rem}s` : `~${mins} min`;
+  };
+
+  useEffect(() => {
+    if (!isGenerating && !isComposingScene) {
+      setElapsedSec(0);
+      setEtaSeconds(null);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setElapsedSec((prev) => prev + 1);
+      setEtaSeconds((prev) => (prev !== null && prev > 1 ? prev - 1 : prev));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isGenerating, isComposingScene]);
 
   // Scene reference search state
   const [refQuery, setRefQuery] = useState('');
@@ -314,6 +346,8 @@ export default function App() {
     const resolvedGrade = activeGrade === 'auto' ? direction.colorGrade : activeGrade;
     setLastDirection({ ...direction, colorGrade: resolvedGrade });
 
+    const localStartMs = Date.now();
+    setEtaSeconds(Math.max(4, activeDuration));
     setStatusMessage('Renderizando quadros cinematográficos em 30 FPS...');
     const result = await renderCinematicVideo({
       imageSources,
@@ -325,7 +359,13 @@ export default function App() {
       letterbox: direction.letterbox,
       durationSec: activeDuration,
       showCaption: activeCaption,
-      onProgress: (p) => setProgress(p),
+      onProgress: (p) => {
+        setProgress(p);
+        if (p >= 5 && p < 100) {
+          const elapsed = (Date.now() - localStartMs) / 1000;
+          setEtaSeconds(Math.max(1, Math.round((elapsed / p) * (100 - p))));
+        }
+      },
     });
 
     if (videoUrl && videoUrl.startsWith('blob:')) {
@@ -670,6 +710,9 @@ export default function App() {
               let retryCount = 0;
               const maxPolls = 180; // ~10 min max
               let jobError: string | null = null;
+              let clipRunStartMs: number | null = null;
+              const remainingClipsAfter = clipCount - 1 - i;
+              setEtaSeconds((remainingClipsAfter + 1) * 140);
 
               for (let poll = 0; poll < maxPolls; poll++) {
                 await new Promise((r) => setTimeout(r, 3500));
@@ -705,7 +748,20 @@ export default function App() {
                   setStatusMessage(`${clipPrefix}Na fila da GPU (${modelLabel})...`);
                 } else if (jobData.status === 'encoding') {
                   setStatusMessage(`${clipPrefix}Codificando vídeo MP4 em alta qualidade...`);
+                  setEtaSeconds(remainingClipsAfter * 140 + 6);
                 } else if (jobData.status === 'running') {
+                  if (clipRunStartMs === null) {
+                    clipRunStartMs = Date.now();
+                  }
+                  if (jobData.step >= 1 && jobData.totalSteps > 0) {
+                    const elapsedClipSec = Math.max(1, (Date.now() - clipRunStartMs) / 1000);
+                    const secPerStep = elapsedClipSec / jobData.step;
+                    const remSteps = Math.max(0, jobData.totalSteps - jobData.step);
+                    const remCurrentSec = remSteps * secPerStep + 6;
+                    const futureClipsSec =
+                      remainingClipsAfter * (jobData.totalSteps * secPerStep + 8);
+                    setEtaSeconds(Math.max(5, Math.round(remCurrentSec + futureClipsSec)));
+                  }
                   const stepInfo =
                     jobData.step && jobData.totalSteps
                       ? ` · passo ${jobData.step}/${jobData.totalSteps}`
@@ -1784,7 +1840,7 @@ export default function App() {
                   {isGenerating ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      Gerando Vídeo ({progress}%)
+                      Gerando Vídeo ({progress}%{etaSeconds !== null ? ` · ${formatEta(etaSeconds)}` : ''})
                     </>
                   ) : (
                     <>
@@ -1828,11 +1884,27 @@ export default function App() {
                         </p>
                       </div>
                       {!isComposingScene && (
-                        <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
-                          <div
-                            className="h-full bg-gradient-to-r from-amber-400 to-rose-500 transition-all duration-200"
-                            style={{ width: `${progress}%` }}
-                          />
+                        <div className="space-y-2.5">
+                          <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
+                            <div
+                              className="h-full bg-gradient-to-r from-amber-400 to-rose-500 transition-all duration-200"
+                              style={{ width: `${progress}%` }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-3 text-[11px] text-slate-300 bg-white/5 border border-white/10 rounded-xl px-3 py-1.5">
+                            <span>
+                              Decorrido:{' '}
+                              <strong className="text-white tabular-nums">
+                                {formatClock(elapsedSec)}
+                              </strong>
+                            </span>
+                            <span>
+                              Falta:{' '}
+                              <strong className="text-amber-300 tabular-nums">
+                                {formatEta(etaSeconds)}
+                              </strong>
+                            </span>
+                          </div>
                         </div>
                       )}
                     </div>
