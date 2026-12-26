@@ -12,8 +12,7 @@
   "dependencies": {
     "@gradio/client": "^2.9.0",
     "express": "^4.21.2",
-    "firebase-admin": "^13.2.0",
-    "msedge-tts": "^2.1.1"
+    "firebase-admin": "^13.2.0"
   },
   "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "0.0.2",
