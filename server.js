@@ -936,6 +936,49 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
     ]);
     const safeEmotion = allowedEmotions.has(emotion) ? emotion : 'Happiness';
 
+    const tryLeapTalk = async () => {
+      const client = await Client.connect('hugging-apps/leaptalk-talking-head', clientOpts);
+      const result = await client.predict('/generate', {
+        portrait_image: handle_file(firstImageBlob),
+        speech_audio: handle_file(audioBlob),
+        max_seconds: 12,
+        num_inference_steps: 1,
+        guidance_scale: 1.0,
+        seed: Math.floor(Math.random() * 100000),
+        auto_crop_face: true,
+      });
+      const videoUrl = extractVideoUrlFromGradio(result?.data);
+      if (!videoUrl) throw new Error('LeapTalk não retornou vídeo.');
+      let videoDataUrl = videoUrl;
+      try {
+        videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
+      } catch {
+        videoDataUrl = videoUrl;
+      }
+      return { modelId: 'Foto Falante · LeapTalk HD (PT-BR)', videoDataUrl };
+    };
+
+    const tryDitto = async () => {
+      const client = await Client.connect('Acuna-personal/ditto-talkinghead', clientOpts);
+      const result = await client.predict('/process_talking_head_optimized', {
+        audio_file: handle_file(audioBlob),
+        source_image: handle_file(firstImageBlob),
+        avatar_token: '',
+        use_resolution_optimization: true,
+        use_inference_cache: true,
+        use_parallel_processing: true,
+      });
+      const videoUrl = extractVideoUrlFromGradio(result?.data);
+      if (!videoUrl) throw new Error('Ditto não retornou vídeo.');
+      let videoDataUrl = videoUrl;
+      try {
+        videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
+      } catch {
+        videoDataUrl = videoUrl;
+      }
+      return { modelId: 'Foto Falante · Ditto Lip-Sync (PT-BR)', videoDataUrl };
+    };
+
     const tryMoDA = async () => {
       const client = await Client.connect('multimodalart/MoDA-fast-talking-head', clientOpts);
       const result = await client.predict('/generate_motion', {
@@ -955,63 +998,39 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
       return { modelId: 'Foto Falante · MoDA Lip-Sync (PT-BR)', videoDataUrl };
     };
 
-    const tryFantasyTalking = async () => {
-      const client = await Client.connect('acvlab/FantasyTalking', clientOpts);
-      const result = await client.predict('/generate_video', {
-        image_path: handle_file(firstImageBlob),
-        audio_path: handle_file(audioBlob),
-        prompt: 'A realistic person speaking naturally to the camera with subtle head movement and natural facial expressions.',
-        prompt_cfg_scale: 5,
-        audio_cfg_scale: 5,
-        audio_weight: 1,
-        image_size: 512,
-        max_num_frames: 81,
-        inference_steps: 20,
-        seed: Math.floor(Math.random() * 100000),
+    const trySadTalkerCpu = async () => {
+      const client = await Client.connect('John6666/SadTalker', clientOpts);
+      const result = await client.predict('/test', {
+        source_image: handle_file(firstImageBlob),
+        driven_audio: handle_file(audioBlob),
+        preprocess: 'crop',
+        still_mode: false,
+        use_enhancer: false,
+        batch_size: 1,
+        size: 256,
+        pose_style: 0,
+        facerender: 'facevid2vid',
+        exp_scale: 1,
+        use_ref_video: false,
+        ref_video: null,
+        ref_info: 'pose',
+        use_idle_mode: false,
+        length_of_audio: 5,
+        use_blink: true,
       });
       const videoUrl = extractVideoUrlFromGradio(result?.data);
-      if (!videoUrl) throw new Error('FantasyTalking não retornou vídeo.');
+      if (!videoUrl) throw new Error('SadTalker CPU não retornou vídeo.');
       let videoDataUrl = videoUrl;
       try {
         videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
       } catch {
         videoDataUrl = videoUrl;
       }
-      return { modelId: 'Foto Falante · FantasyTalking (PT-BR)', videoDataUrl };
-    };
-
-    const tryEchoMimic = async () => {
-      const client = await Client.connect('fffiloni/EchoMimic', clientOpts);
-      const result = await client.predict('/generate_video', {
-        uploaded_img: handle_file(firstImageBlob),
-        uploaded_audio: handle_file(audioBlob),
-        width: 512,
-        height: 512,
-        length: 1200,
-        seed: Math.floor(Math.random() * 100000),
-        facemask_dilation_ratio: 0.1,
-        facecrop_dilation_ratio: 0.5,
-        context_frames: 12,
-        context_overlap: 3,
-        cfg: 2.5,
-        steps: 20,
-        sample_rate: 16000,
-        fps: 24,
-        device: 'cuda',
-      });
-      const videoUrl = extractVideoUrlFromGradio(result?.data);
-      if (!videoUrl) throw new Error('EchoMimic não retornou vídeo.');
-      let videoDataUrl = videoUrl;
-      try {
-        videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
-      } catch {
-        videoDataUrl = videoUrl;
-      }
-      return { modelId: 'Foto Falante · EchoMimic (PT-BR)', videoDataUrl };
+      return { modelId: 'Foto Falante · SadTalker CPU (0 GPU · PT-BR)', videoDataUrl };
     };
 
     let lastLipSyncErr = null;
-    for (const attempt of [tryMoDA, tryFantasyTalking, tryEchoMimic]) {
+    for (const attempt of [tryLeapTalk, tryDitto, tryMoDA, trySadTalkerCpu]) {
       try {
         const out = await attempt();
         return res.json({
@@ -1023,7 +1042,7 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
       } catch (err) {
         lastLipSyncErr = err;
         const formatted = formatZeroGpuError(err, 'Foto Falante (Lip-Sync)');
-        if (formatted.code === 'ZEROGPU_QUOTA' || formatted.code === 'INVALID_TOKEN') {
+        if (formatted.code === 'INVALID_TOKEN') {
           return res.status(200).json({
             ok: false,
             modelId: 'Foto Falante (Lip-Sync)',
