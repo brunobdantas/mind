@@ -208,33 +208,147 @@ function formatZeroGpuError(err, modelLabel) {
   };
 }
 
-async function getStoredHfConfig() {
+async function getStoredApiConfig() {
   try {
     const snap = await adminDb.collection(GPU_CONFIG_COLLECTION).doc(GPU_CONFIG_DOC_ID).get();
     if (!snap.exists) {
-      return { hfToken: '', hfAccount: '', updatedAt: '' };
+      return { hfToken: '', hfAccount: '', geminiApiKey: '', updatedAt: '' };
     }
     const data = snap.data() || {};
     return {
       hfToken: typeof data.hfToken === 'string' ? data.hfToken : '',
       hfAccount: typeof data.hfAccount === 'string' ? data.hfAccount : '',
+      geminiApiKey: typeof data.geminiApiKey === 'string' ? data.geminiApiKey : '',
       updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : '',
     };
   } catch (err) {
-    console.error('Failed reading HF config:', err?.message || err);
-    return { hfToken: '', hfAccount: '', updatedAt: '' };
+    console.error('Failed reading API config:', err?.message || err);
+    return { hfToken: '', hfAccount: '', geminiApiKey: '', updatedAt: '' };
   }
+}
+
+function parseDataUrl(dataUrl) {
+  const match = String(dataUrl).match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) {
+    throw new Error('Formato de imagem inválido.');
+  }
+  return { mimeType: match[1], base64: match[2] };
+}
+
+async function editPhotoWithGemini({ imageDataUrl, prompt, apiKey, preferPro = false }) {
+  const { mimeType, base64 } = parseDataUrl(imageDataUrl);
+  const modelsToTry = preferPro
+    ? [
+        { id: 'gemini-3-pro-image', label: 'Gemini Nano Banana Pro' },
+        { id: 'gemini-nano-banana-3', label: 'Gemini Nano Banana 3' },
+        { id: 'gemini-3.1-flash-lite-image', label: 'Gemini 3.1 Flash Lite Image' },
+        { id: 'gemini-2.5-flash-image', label: 'Gemini 2.5 Flash Image' },
+      ]
+    : [
+        { id: 'gemini-nano-banana-3', label: 'Gemini Nano Banana 3' },
+        { id: 'gemini-3.1-flash-lite-image', label: 'Gemini 3.1 Flash Lite Image' },
+        { id: 'gemini-2.5-flash-image', label: 'Gemini 2.5 Flash Image' },
+      ];
+
+  const instruction = `Edite a foto enviada aplicando exatamente o ajuste pedido pelo usuário, mantendo a identidade facial, proporções naturais e realismo fotográfico de alta qualidade.\n\nInstrução do usuário: ${prompt}`;
+
+  let lastError = null;
+  for (const m of modelsToTry) {
+    try {
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m.id)}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  { text: instruction },
+                  { inlineData: { mimeType, data: base64 } },
+                ],
+              },
+            ],
+            generationConfig: {
+              responseModalities: ['IMAGE', 'TEXT'],
+            },
+          }),
+        }
+      );
+
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = data?.error?.message || `HTTP ${resp.status}`;
+        if (resp.status === 401 || resp.status === 403 || /API_KEY_INVALID|invalid api key/i.test(msg)) {
+          const authErr = new Error(
+            'Chave da API do Google AI Studio (Gemini) inválida ou sem permissão. Gere uma nova chave em aistudio.google.com/apikey.'
+          );
+          authErr.code = 'GEMINI_INVALID_KEY';
+          throw authErr;
+        }
+        const err = new Error(`${m.label}: ${msg}`);
+        err.status = resp.status;
+        lastError = err;
+        console.warn(`Gemini model ${m.id} failed (${resp.status}):`, msg);
+        continue;
+      }
+
+      const candidates = Array.isArray(data?.candidates) ? data.candidates : [];
+      for (const cand of candidates) {
+        const parts = cand?.content?.parts || [];
+        for (const part of parts) {
+          const inline = part?.inlineData || part?.inline_data;
+          if (inline?.data) {
+            const outMime = inline.mimeType || inline.mime_type || 'image/png';
+            return {
+              modelId: m.label,
+              editedImageDataUrl: `data:${outMime};base64,${inline.data}`,
+            };
+          }
+        }
+      }
+
+      const textFallback = candidates?.[0]?.content?.parts
+        ?.map((p) => p?.text)
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      lastError = new Error(
+        textFallback
+          ? `${m.label} respondeu sem imagem: ${textFallback.slice(0, 180)}`
+          : `${m.label} não retornou imagem (verifique se o prompt não foi bloqueado por política de segurança).`
+      );
+    } catch (err) {
+      if (err?.code === 'GEMINI_INVALID_KEY') throw err;
+      lastError = err;
+      console.warn(`Gemini model ${m.id} exception:`, err?.message || err);
+    }
+  }
+
+  const rawMsg = lastError?.message || 'Erro ao chamar a API do Gemini.';
+  if (/quota|RESOURCE_EXHAUSTED|429|billing/i.test(rawMsg)) {
+    const qErr = new Error(
+      `Limite da API Gemini atingido nesta chave (${rawMsg.slice(0, 180)}). Verifique a cota ou ative faturamento no Google AI Studio (aistudio.google.com).`
+    );
+    qErr.code = 'GEMINI_QUOTA';
+    throw qErr;
+  }
+  throw lastError || new Error('Não foi possível editar a foto com o Gemini agora.');
 }
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, mode: 'photo-editor', database: firebaseConfig.firestoreDatabaseId });
 });
 
-// Public status (never leaks the HF token)
+// Public status (never leaks API keys or tokens)
 app.get('/api/gpu-status', async (_req, res) => {
-  const cfg = await getStoredHfConfig();
+  const cfg = await getStoredApiConfig();
   return res.json({
     ok: true,
+    geminiConfigured: Boolean(cfg.geminiApiKey),
     hfConfigured: Boolean(cfg.hfToken),
     hfAccount: cfg.hfAccount || '',
     updatedAt: cfg.updatedAt || '',
@@ -242,12 +356,77 @@ app.get('/api/gpu-status', async (_req, res) => {
 });
 
 app.get('/api/admin/gpu-config', verifyAdminMiddleware, async (_req, res) => {
-  const cfg = await getStoredHfConfig();
+  const cfg = await getStoredApiConfig();
   return res.json({
     ok: true,
+    hasGeminiKey: Boolean(cfg.geminiApiKey),
     hasHfToken: Boolean(cfg.hfToken),
     hfAccount: cfg.hfAccount,
     updatedAt: cfg.updatedAt,
+  });
+});
+
+app.post('/api/admin/gemini-key', verifyAdminMiddleware, async (req, res) => {
+  const rawKey = typeof req.body?.geminiApiKey === 'string' ? req.body.geminiApiKey.trim() : '';
+  const nowIso = new Date().toISOString();
+
+  if (!rawKey) {
+    await adminDb
+      .collection(GPU_CONFIG_COLLECTION)
+      .doc(GPU_CONFIG_DOC_ID)
+      .set(
+        {
+          geminiApiKey: '',
+          updatedAt: nowIso,
+          updatedBy: req.user.email,
+        },
+        { merge: true }
+      );
+    return res.json({ ok: true, hasGeminiKey: false });
+  }
+
+  if (rawKey.length < 20) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Chave inválida. Cole a chave completa gerada em aistudio.google.com/apikey.',
+    });
+  }
+
+  try {
+    const checkResp = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/models?pageSize=3',
+      { headers: { 'x-goog-api-key': rawKey } }
+    );
+    if (!checkResp.ok) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          'O Google AI Studio rejeitou esta chave. Crie uma nova chave em aistudio.google.com/apikey e tente novamente.',
+      });
+    }
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      error: `Não foi possível validar a chave no Google AI Studio: ${err?.message || err}`,
+    });
+  }
+
+  await adminDb
+    .collection(GPU_CONFIG_COLLECTION)
+    .doc(GPU_CONFIG_DOC_ID)
+    .set(
+      {
+        geminiApiKey: rawKey,
+        updatedAt: nowIso,
+        updatedBy: req.user.email,
+      },
+      { merge: true }
+    );
+
+  return res.json({
+    ok: true,
+    hasGeminiKey: true,
+    updatedAt: nowIso,
   });
 });
 
@@ -321,7 +500,13 @@ app.post('/api/admin/hf-token', verifyAdminMiddleware, async (req, res) => {
 });
 
 app.post('/api/edit-photo', verifyIdTokenMiddleware, photoEditRateLimiter, async (req, res) => {
-  const { imageDataUrl, prompt, model = 'auto', hfToken = '' } = req.body || {};
+  const {
+    imageDataUrl,
+    prompt,
+    model = 'gemini-flash',
+    geminiApiKey = '',
+    hfToken = '',
+  } = req.body || {};
 
   if (!imageDataUrl || typeof imageDataUrl !== 'string') {
     return res.status(400).json({ ok: false, error: 'Envie uma foto antes de editar.' });
@@ -334,9 +519,42 @@ app.post('/api/edit-photo', verifyIdTokenMiddleware, photoEditRateLimiter, async
     });
   }
 
+  const storedCfg = await getStoredApiConfig();
+  const cleanGeminiKey =
+    (typeof geminiApiKey === 'string' ? geminiApiKey.trim() : '') || storedCfg.geminiApiKey || '';
+
+  if (model === 'gemini-flash' || model === 'gemini-pro') {
+    if (!cleanGeminiKey) {
+      return res.status(200).json({
+        ok: false,
+        code: 'GEMINI_KEY_MISSING',
+        message:
+          'Configure sua chave do Google AI Studio (Gemini) na engrenagem (⚙️) ou no campo abaixo para editar fotos sem limite do Hugging Face.',
+      });
+    }
+    try {
+      const out = await editPhotoWithGemini({
+        imageDataUrl,
+        prompt: cleanPrompt,
+        apiKey: cleanGeminiKey,
+        preferPro: model === 'gemini-pro',
+      });
+      return res.json({
+        ok: true,
+        modelId: out.modelId,
+        editedImageDataUrl: out.editedImageDataUrl,
+      });
+    } catch (err) {
+      return res.status(200).json({
+        ok: false,
+        code: err?.code || 'GEMINI_ERROR',
+        message: err?.message || 'Não foi possível editar a foto com o Gemini agora.',
+      });
+    }
+  }
+
   const userHfToken = typeof hfToken === 'string' ? hfToken.trim() : '';
-  const storedCfg = userHfToken ? null : await getStoredHfConfig();
-  const cleanToken = userHfToken || storedCfg?.hfToken || '';
+  const cleanToken = userHfToken || storedCfg.hfToken || '';
   const clientOpts = cleanToken ? { token: cleanToken } : undefined;
 
   let imageBlob;

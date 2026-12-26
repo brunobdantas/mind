@@ -151,7 +151,16 @@ export default function App() {
   const [photo, setPhoto] = useState<UploadedPhoto | null>(null);
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
-  const [model, setModel] = useState<PhotoEditModel>('auto');
+  const [model, setModel] = useState<PhotoEditModel>('gemini-flash');
+
+  const [geminiApiKey, setGeminiApiKey] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('mind_gemini_key') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [showOwnGeminiKey, setShowOwnGeminiKey] = useState(false);
 
   const [hfToken, setHfToken] = useState<string>(() => {
     try {
@@ -162,12 +171,18 @@ export default function App() {
   });
   const [showOwnHfToken, setShowOwnHfToken] = useState(false);
 
-  const [serverHfStatus, setServerHfStatus] = useState<{
+  const [serverApiStatus, setServerApiStatus] = useState<{
+    geminiConfigured: boolean;
     hfConfigured: boolean;
     hfAccount: string;
-  }>({ hfConfigured: false, hfAccount: '' });
+  }>({ geminiConfigured: false, hfConfigured: false, hfAccount: '' });
 
   const [showAdminModal, setShowAdminModal] = useState(false);
+  const [adminGeminiKey, setAdminGeminiKey] = useState('');
+  const [isSavingAdminGemini, setIsSavingAdminGemini] = useState(false);
+  const [adminGeminiStatus, setAdminGeminiStatus] = useState<{ ok: boolean; text: string } | null>(
+    null
+  );
   const [adminHfToken, setAdminHfToken] = useState('');
   const [isSavingAdminHf, setIsSavingAdminHf] = useState(false);
   const [adminHfStatus, setAdminHfStatus] = useState<{ ok: boolean; text: string } | null>(null);
@@ -204,7 +219,8 @@ export default function App() {
       .then((r) => r.json())
       .then((d) => {
         if (d?.ok) {
-          setServerHfStatus({
+          setServerApiStatus({
+            geminiConfigured: Boolean(d.geminiConfigured),
             hfConfigured: Boolean(d.hfConfigured),
             hfAccount: d.hfAccount || '',
           });
@@ -348,9 +364,13 @@ export default function App() {
 
     setIsEditing(true);
     setStatusMessage(
-      model === 'flux-kontext'
-        ? 'Editando sua foto com FLUX.1 Kontext Dev (10 a 25 segundos)...'
-        : 'Editando sua foto com Qwen-Image-Edit Fast (6 a 18 segundos)...'
+      model === 'gemini-pro'
+        ? 'Editando sua foto com Gemini Nano Banana Pro (4 a 10 segundos)...'
+        : model === 'gemini-flash'
+          ? 'Editando sua foto com Gemini Nano Banana (3 a 8 segundos)...'
+          : model === 'flux-kontext'
+            ? 'Editando sua foto com FLUX.1 Kontext Dev (10 a 25 segundos)...'
+            : 'Editando sua foto com Qwen-Image-Edit Fast (6 a 18 segundos)...'
     );
 
     try {
@@ -364,6 +384,7 @@ export default function App() {
           imageDataUrl: photo.aiDataUrl,
           prompt: prompt.trim(),
           model,
+          geminiApiKey: geminiApiKey.trim(),
           hfToken: hfToken.trim(),
         }),
       });
@@ -509,6 +530,8 @@ export default function App() {
 
   const handleOpenAdminModal = async () => {
     setShowAdminModal(true);
+    setAdminGeminiStatus(null);
+    setAdminGeminiKey('');
     setAdminHfStatus(null);
     setAdminHfToken('');
     if (!auth.currentUser) return;
@@ -519,10 +542,17 @@ export default function App() {
       });
       const data = await resp.json();
       if (data.ok) {
-        setServerHfStatus({
+        setServerApiStatus({
+          geminiConfigured: Boolean(data.hasGeminiKey),
           hfConfigured: Boolean(data.hasHfToken),
           hfAccount: data.hfAccount || '',
         });
+        if (data.hasGeminiKey) {
+          setAdminGeminiStatus({
+            ok: true,
+            text: 'Chave Google AI Studio (Gemini) ativa no servidor!',
+          });
+        }
         if (data.hasHfToken) {
           setAdminHfStatus({
             ok: true,
@@ -532,6 +562,44 @@ export default function App() {
       }
     } catch {
       // ignore
+    }
+  };
+
+  const handleSaveAdminGeminiKey = async (nextKey: string) => {
+    if (!auth.currentUser) return;
+    setIsSavingAdminGemini(true);
+    setAdminGeminiStatus(null);
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      const resp = await fetch('/api/admin/gemini-key', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ geminiApiKey: nextKey.trim() }),
+      });
+      const data = await resp.json();
+      if (data.ok) {
+        setAdminGeminiKey('');
+        const active = Boolean(data.hasGeminiKey);
+        setServerApiStatus((prev) => ({ ...prev, geminiConfigured: active }));
+        setAdminGeminiStatus({
+          ok: true,
+          text: active
+            ? 'Chave Gemini validada e ativada no servidor!'
+            : 'Chave Gemini removida do servidor.',
+        });
+      } else {
+        setAdminGeminiStatus({
+          ok: false,
+          text: data.error || 'Não foi possível validar a chave Gemini.',
+        });
+      }
+    } catch {
+      setAdminGeminiStatus({ ok: false, text: 'Erro de rede ao salvar a chave Gemini.' });
+    } finally {
+      setIsSavingAdminGemini(false);
     }
   };
 
@@ -553,10 +621,11 @@ export default function App() {
       if (data.ok) {
         setAdminHfToken('');
         const active = Boolean(data.hasHfToken);
-        setServerHfStatus({
+        setServerApiStatus((prev) => ({
+          ...prev,
           hfConfigured: active,
           hfAccount: data.hfAccount || '',
-        });
+        }));
         setAdminHfStatus({
           ok: true,
           text: active
@@ -632,12 +701,14 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleOpenAdminModal}
-                title="Configurar Token Hugging Face do Servidor"
+                title="Configurar Chaves de IA do Servidor (Gemini & Hugging Face)"
                 className="px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 flex items-center gap-1.5 transition cursor-pointer"
               >
                 <span
                   className={`w-2 h-2 rounded-full ${
-                    serverHfStatus.hfConfigured ? 'bg-emerald-400' : 'bg-amber-400'
+                    serverApiStatus.geminiConfigured || serverApiStatus.hfConfigured
+                      ? 'bg-emerald-400'
+                      : 'bg-amber-400'
                   }`}
                 />
                 <Settings className="w-3.5 h-3.5" />
@@ -669,14 +740,14 @@ export default function App() {
         </div>
       </header>
 
-      {/* Admin HF Token Modal */}
+      {/* Admin API Keys Modal */}
       {showAdminModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl bg-[#11131c] border border-white/15 p-5 space-y-4 shadow-2xl">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-md rounded-2xl bg-[#11131c] border border-white/15 p-5 space-y-5 shadow-2xl my-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
                 <Settings className="w-4 h-4 text-amber-400" />
-                Token Hugging Face do Servidor
+                Chaves de IA do Servidor
               </h3>
               <button
                 type="button"
@@ -687,51 +758,117 @@ export default function App() {
               </button>
             </div>
 
-            <p className="text-xs text-slate-400 leading-relaxed">
-              O token salvo aqui fica protegido no servidor e alimenta as edições de foto com{' '}
-              <strong className="text-slate-200">Qwen-Image-Edit Fast</strong> e{' '}
-              <strong className="text-slate-200">FLUX.1 Kontext Dev</strong> no celular e no
-              computador.
-            </p>
-
-            <input
-              type="password"
-              value={adminHfToken}
-              onChange={(e) => setAdminHfToken(e.target.value)}
-              placeholder="Cole o token do Hugging Face (hf_...)"
-              className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400/60"
-            />
-
-            {adminHfStatus && (
-              <p
-                className={`text-xs font-medium rounded-xl px-3 py-2 border ${
-                  adminHfStatus.ok
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                    : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-                }`}
-              >
-                {adminHfStatus.text}
+            {/* 1. Gemini API Key */}
+            <div className="rounded-xl bg-white/[0.03] border border-amber-400/25 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-bold text-amber-200">
+                  1. Google AI Studio · Gemini Nano Banana (Recomendado)
+                </h4>
+                <a
+                  href="https://aistudio.google.com/apikey"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[11px] text-amber-300 hover:text-amber-200 underline inline-flex items-center gap-1 shrink-0"
+                >
+                  Gerar chave
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Roda em 3–8 segundos, entende português nativamente e não depende da fila ZeroGPU.
               </p>
-            )}
+              <input
+                type="password"
+                value={adminGeminiKey}
+                onChange={(e) => setAdminGeminiKey(e.target.value)}
+                placeholder="Cole a chave do Google AI Studio (AIza...)"
+                className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400/60"
+              />
+              {adminGeminiStatus && (
+                <p
+                  className={`text-xs font-medium rounded-xl px-3 py-2 border ${
+                    adminGeminiStatus.ok
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {adminGeminiStatus.text}
+                </p>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={isSavingAdminGemini}
+                  onClick={() => handleSaveAdminGeminiKey('')}
+                  className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-rose-500/20 text-xs font-semibold text-slate-300 hover:text-rose-200 transition cursor-pointer"
+                >
+                  Remover
+                </button>
+                <button
+                  type="button"
+                  disabled={isSavingAdminGemini || !adminGeminiKey.trim()}
+                  onClick={() => handleSaveAdminGeminiKey(adminGeminiKey)}
+                  className="px-4 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isSavingAdminGemini && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Validar e Salvar Gemini
+                </button>
+              </div>
+            </div>
 
-            <div className="flex items-center justify-between gap-2 pt-1">
-              <button
-                type="button"
-                disabled={isSavingAdminHf}
-                onClick={() => handleSaveAdminHfToken('')}
-                className="px-3 py-2 rounded-xl bg-white/5 hover:bg-rose-500/20 text-xs font-semibold text-slate-300 hover:text-rose-200 transition cursor-pointer"
-              >
-                Remover Token
-              </button>
-              <button
-                type="button"
-                disabled={isSavingAdminHf || !adminHfToken.trim()}
-                onClick={() => handleSaveAdminHfToken(adminHfToken)}
-                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs transition flex items-center gap-1.5 cursor-pointer"
-              >
-                {isSavingAdminHf && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                Validar e Salvar
-              </button>
+            {/* 2. Hugging Face Token (Optional) */}
+            <div className="rounded-xl bg-white/[0.03] border border-white/10 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-bold text-slate-200">
+                  2. Hugging Face (Opcional · Qwen / FLUX)
+                </h4>
+                <a
+                  href="https://huggingface.co/settings/tokens/new?tokenType=read"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[11px] text-slate-300 hover:text-white underline inline-flex items-center gap-1 shrink-0"
+                >
+                  Gerar token
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+              <input
+                type="password"
+                value={adminHfToken}
+                onChange={(e) => setAdminHfToken(e.target.value)}
+                placeholder="Cole o token do Hugging Face (hf_...)"
+                className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400/60"
+              />
+              {adminHfStatus && (
+                <p
+                  className={`text-xs font-medium rounded-xl px-3 py-2 border ${
+                    adminHfStatus.ok
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {adminHfStatus.text}
+                </p>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={isSavingAdminHf}
+                  onClick={() => handleSaveAdminHfToken('')}
+                  className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-rose-500/20 text-xs font-semibold text-slate-300 hover:text-rose-200 transition cursor-pointer"
+                >
+                  Remover
+                </button>
+                <button
+                  type="button"
+                  disabled={isSavingAdminHf || !adminHfToken.trim()}
+                  onClick={() => handleSaveAdminHfToken(adminHfToken)}
+                  className="px-4 py-1.5 rounded-xl bg-white/15 hover:bg-white/20 disabled:opacity-50 text-white font-bold text-xs transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isSavingAdminHf && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Salvar HF
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -886,23 +1023,45 @@ export default function App() {
                 <div className="grid grid-cols-1 gap-2">
                   <button
                     type="button"
-                    onClick={() => setModel('auto')}
+                    onClick={() => setModel('gemini-flash')}
                     className={`text-left p-3 rounded-xl border transition cursor-pointer ${
-                      model === 'auto'
+                      model === 'gemini-flash'
                         ? 'bg-amber-500/10 border-amber-400/60 text-white'
                         : 'bg-[#090a0f] border-white/10 text-slate-300 hover:border-white/25'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold">
-                        Automático · Melhor & Mais Rápido (Recomendado)
+                        Gemini Nano Banana · Google AI (Recomendado)
                       </span>
                       <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
-                        ~8s
+                        ~4s · PT-BR
                       </span>
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
-                      Usa Qwen-Image-Edit Fast com fallback automático para FLUX.1 Kontext Dev
+                      Entende português nativo, mantém o rosto idêntico e não depende da fila ZeroGPU
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setModel('gemini-pro')}
+                    className={`text-left p-3 rounded-xl border transition cursor-pointer ${
+                      model === 'gemini-pro'
+                        ? 'bg-amber-500/10 border-amber-400/60 text-white'
+                        : 'bg-[#090a0f] border-white/10 text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold">
+                        Gemini Nano Banana Pro · Qualidade Máxima
+                      </span>
+                      <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-indigo-500/20 text-indigo-200 border border-indigo-400/30">
+                        Studio Pro
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      Edições complexas, fotorrealismo de estúdio e alta fidelidade de detalhes
                     </div>
                   </button>
 
@@ -917,12 +1076,12 @@ export default function App() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold">Qwen-Image-Edit Fast</span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-amber-500/15 text-amber-300 border border-amber-400/30">
-                        Ultra-rápido
+                      <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-white/10 text-slate-300 border border-white/15">
+                        Hugging Face
                       </span>
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
-                      Excelente para seguir instruções precisas, trocar roupas, cenários e textos
+                      Alternativa aberta via ZeroGPU (requer cota diária do Hugging Face)
                     </div>
                   </button>
 
@@ -937,81 +1096,151 @@ export default function App() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold">FLUX.1 Kontext Dev</span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-indigo-500/20 text-indigo-200 border border-indigo-400/30">
-                        Black Forest Labs
+                      <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-white/10 text-slate-300 border border-white/15">
+                        Hugging Face
                       </span>
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
-                      Fotorrealismo cinematográfico e altíssima fidelidade ao rosto original
+                      Alternativa Black Forest Labs via ZeroGPU (requer cota diária do Hugging Face)
                     </div>
                   </button>
                 </div>
 
-                {/* HF Token bar */}
-                <div className="pt-1">
-                  {serverHfStatus.hfConfigured && !showOwnHfToken && !hfToken.trim() ? (
-                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-200">
-                      <span>GPU gratuita do servidor conectada — pronto para editar!</span>
-                      <button
-                        type="button"
-                        onClick={() => setShowOwnHfToken(true)}
-                        className="text-amber-300 hover:text-amber-200 underline shrink-0 cursor-pointer"
-                      >
-                        Usar token próprio
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="p-3 rounded-xl bg-amber-500/5 border border-amber-400/25 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="text-xs font-semibold text-amber-200">
-                          Token Gratuito do Hugging Face (tipo Read)
-                        </label>
-                        <a
-                          href="https://huggingface.co/settings/tokens/new?tokenType=read"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[11px] text-amber-300 hover:text-amber-200 underline inline-flex items-center gap-1"
-                        >
-                          Gerar token
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
-                      </div>
-                      <input
-                        type="password"
-                        value={hfToken}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setHfToken(val);
-                          try {
-                            if (val.trim()) sessionStorage.setItem('mind_hf_token', val.trim());
-                            else sessionStorage.removeItem('mind_hf_token');
-                          } catch {
-                            // ignore
-                          }
-                        }}
-                        placeholder="Cole seu token gratuito (hf_...)"
-                        className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400/60"
-                      />
-                      {serverHfStatus.hfConfigured && (
+                {/* API Key bar */}
+                {model === 'gemini-flash' || model === 'gemini-pro' ? (
+                  <div className="pt-1">
+                    {serverApiStatus.geminiConfigured && !showOwnGeminiKey && !geminiApiKey.trim() ? (
+                      <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-200">
+                        <span>Chave Gemini do servidor conectada — pronto para editar!</span>
                         <button
                           type="button"
-                          onClick={() => {
-                            setHfToken('');
-                            setShowOwnHfToken(false);
+                          onClick={() => setShowOwnGeminiKey(true)}
+                          className="text-amber-300 hover:text-amber-200 underline shrink-0 cursor-pointer"
+                        >
+                          Usar chave própria
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="p-3 rounded-xl bg-amber-500/5 border border-amber-400/25 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-xs font-semibold text-amber-200">
+                            Chave Google AI Studio (Gemini)
+                          </label>
+                          <a
+                            href="https://aistudio.google.com/apikey"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[11px] text-amber-300 hover:text-amber-200 underline inline-flex items-center gap-1"
+                          >
+                            Criar chave grátis
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </div>
+                        <input
+                          type="password"
+                          value={geminiApiKey}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setGeminiApiKey(val);
                             try {
-                              sessionStorage.removeItem('mind_hf_token');
+                              if (val.trim()) sessionStorage.setItem('mind_gemini_key', val.trim());
+                              else sessionStorage.removeItem('mind_gemini_key');
                             } catch {
                               // ignore
                             }
                           }}
-                          className="text-[11px] text-emerald-300 hover:text-emerald-200 underline cursor-pointer"
+                          placeholder="Cole sua chave do Google AI Studio (AIza...)"
+                          className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400/60"
+                        />
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                          <span>Dica: salve na engrenagem (⚙️) no topo para não precisar colar de novo.</span>
+                          {serverApiStatus.geminiConfigured && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setGeminiApiKey('');
+                                setShowOwnGeminiKey(false);
+                                try {
+                                  sessionStorage.removeItem('mind_gemini_key');
+                                } catch {
+                                  // ignore
+                                }
+                              }}
+                              className="text-emerald-300 hover:text-emerald-200 underline shrink-0 cursor-pointer"
+                            >
+                              Usar do servidor
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="pt-1">
+                    {serverApiStatus.hfConfigured && !showOwnHfToken && !hfToken.trim() ? (
+                      <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-200">
+                        <span>Token Hugging Face do servidor conectado!</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowOwnHfToken(true)}
+                          className="text-amber-300 hover:text-amber-200 underline shrink-0 cursor-pointer"
                         >
-                          Voltar para GPU do servidor
+                          Usar token próprio
                         </button>
-                      )}
-                    </div>
-                  )}
-                </div>
+                      </div>
+                    ) : (
+                      <div className="p-3 rounded-xl bg-amber-500/5 border border-amber-400/25 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-xs font-semibold text-amber-200">
+                            Token Gratuito do Hugging Face (tipo Read)
+                          </label>
+                          <a
+                            href="https://huggingface.co/settings/tokens/new?tokenType=read"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[11px] text-amber-300 hover:text-amber-200 underline inline-flex items-center gap-1"
+                          >
+                            Gerar token
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        </div>
+                        <input
+                          type="password"
+                          value={hfToken}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setHfToken(val);
+                            try {
+                              if (val.trim()) sessionStorage.setItem('mind_hf_token', val.trim());
+                              else sessionStorage.removeItem('mind_hf_token');
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                          placeholder="Cole seu token gratuito (hf_...)"
+                          className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400/60"
+                        />
+                        {serverApiStatus.hfConfigured && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHfToken('');
+                              setShowOwnHfToken(false);
+                              try {
+                                sessionStorage.removeItem('mind_hf_token');
+                              } catch {
+                                // ignore
+                              }
+                            }}
+                            className="text-[11px] text-emerald-300 hover:text-emerald-200 underline cursor-pointer"
+                          >
+                            Voltar para GPU do servidor
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <button
                   type="button"

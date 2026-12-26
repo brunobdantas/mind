@@ -1,4 +1,8 @@
-export type PhotoEditModel = 'auto' | 'qwen-edit-fast' | 'flux-kontext';
+export type PhotoEditModel =
+  | 'gemini-flash'
+  | 'gemini-pro'
+  | 'qwen-edit-fast'
+  | 'flux-kontext';
 
 export interface UploadedPhoto {
   id: string;
