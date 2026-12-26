@@ -208,14 +208,40 @@ function formatZeroGpuError(err, modelLabel) {
   };
 }
 
+function isAllowedColabUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host.endsWith('.trycloudflare.com') ||
+      host.endsWith('.ngrok-free.app') ||
+      host.endsWith('.ngrok.io')
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function getStoredApiConfig() {
   try {
     const snap = await adminDb.collection(GPU_CONFIG_COLLECTION).doc(GPU_CONFIG_DOC_ID).get();
     if (!snap.exists) {
-      return { hfToken: '', hfAccount: '', geminiApiKey: '', updatedAt: '' };
+      return {
+        colabUrl: '',
+        colabSecret: '',
+        gpuLabel: '',
+        hfToken: '',
+        hfAccount: '',
+        geminiApiKey: '',
+        updatedAt: '',
+      };
     }
     const data = snap.data() || {};
     return {
+      colabUrl: typeof data.colabUrl === 'string' ? data.colabUrl : '',
+      colabSecret: typeof data.colabSecret === 'string' ? data.colabSecret : '',
+      gpuLabel: typeof data.gpuLabel === 'string' ? data.gpuLabel : '',
       hfToken: typeof data.hfToken === 'string' ? data.hfToken : '',
       hfAccount: typeof data.hfAccount === 'string' ? data.hfAccount : '',
       geminiApiKey: typeof data.geminiApiKey === 'string' ? data.geminiApiKey : '',
@@ -223,7 +249,15 @@ async function getStoredApiConfig() {
     };
   } catch (err) {
     console.error('Failed reading API config:', err?.message || err);
-    return { hfToken: '', hfAccount: '', geminiApiKey: '', updatedAt: '' };
+    return {
+      colabUrl: '',
+      colabSecret: '',
+      gpuLabel: '',
+      hfToken: '',
+      hfAccount: '',
+      geminiApiKey: '',
+      updatedAt: '',
+    };
   }
 }
 
@@ -343,11 +377,18 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, mode: 'photo-editor', database: firebaseConfig.firestoreDatabaseId });
 });
 
-// Public status (never leaks API keys or tokens)
+app.get('/api/colab-notebook', (_req, res) => {
+  const nbPath = path.join(__dirname, 'mind-colab-fotos.ipynb');
+  res.download(nbPath, 'mind-colab-fotos.ipynb');
+});
+
+// Public status (never leaks API keys, worker secret, or Colab URL)
 app.get('/api/gpu-status', async (_req, res) => {
   const cfg = await getStoredApiConfig();
   return res.json({
     ok: true,
+    colabConfigured: Boolean(cfg.colabUrl && isAllowedColabUrl(cfg.colabUrl)),
+    gpuLabel: cfg.gpuLabel || '',
     geminiConfigured: Boolean(cfg.geminiApiKey),
     hfConfigured: Boolean(cfg.hfToken),
     hfAccount: cfg.hfAccount || '',
@@ -359,11 +400,130 @@ app.get('/api/admin/gpu-config', verifyAdminMiddleware, async (_req, res) => {
   const cfg = await getStoredApiConfig();
   return res.json({
     ok: true,
+    colabUrl: cfg.colabUrl,
+    hasWorkerSecret: Boolean(cfg.colabSecret),
+    gpuLabel: cfg.gpuLabel,
     hasGeminiKey: Boolean(cfg.geminiApiKey),
     hasHfToken: Boolean(cfg.hfToken),
     hfAccount: cfg.hfAccount,
     updatedAt: cfg.updatedAt,
   });
+});
+
+app.post('/api/admin/gpu-config', verifyAdminMiddleware, async (req, res) => {
+  const rawUrl = typeof req.body?.colabUrl === 'string' ? req.body.colabUrl.trim().replace(/\/+$/, '') : '';
+  const rawSecret = typeof req.body?.colabSecret === 'string' ? req.body.colabSecret.trim() : '';
+  const nowIso = new Date().toISOString();
+
+  if (!rawUrl) {
+    await adminDb
+      .collection(GPU_CONFIG_COLLECTION)
+      .doc(GPU_CONFIG_DOC_ID)
+      .set(
+        {
+          colabUrl: '',
+          colabSecret: '',
+          gpuLabel: '',
+          updatedAt: nowIso,
+          updatedBy: req.user.email,
+        },
+        { merge: true }
+      );
+    return res.json({ ok: true, colabUrl: '', hasWorkerSecret: false, gpuLabel: '' });
+  }
+
+  if (!isAllowedColabUrl(rawUrl)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'URL inválida. Cole a URL https://...trycloudflare.com gerada na Célula 3 do Colab.',
+    });
+  }
+
+  const existing = await getStoredApiConfig();
+  const effectiveSecret = rawSecret || existing.colabSecret || '';
+
+  let gpuLabel = 'Colab Pro GPU';
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12_000);
+    const resp = await fetch(`${rawUrl}/health`, {
+      headers: effectiveSecret ? { 'X-Mind-Worker-Key': effectiveSecret } : {},
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (resp.status === 401) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Chave Secreta incorreta. Copie a Chave Secreta exata exibida na Célula 3 do Colab.',
+      });
+    }
+    if (!resp.ok) {
+      return res.status(400).json({
+        ok: false,
+        error: `O servidor do Colab respondeu com status ${resp.status}. Verifique se a Célula 3 ainda está rodando.`,
+      });
+    }
+    const health = await resp.json().catch(() => ({}));
+    if (health?.gpu) gpuLabel = String(health.gpu);
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      error: `Não foi possível conectar ao Colab (${err?.message || err}). Verifique se a Célula 3 está rodando.`,
+    });
+  }
+
+  await adminDb
+    .collection(GPU_CONFIG_COLLECTION)
+    .doc(GPU_CONFIG_DOC_ID)
+    .set(
+      {
+        colabUrl: rawUrl,
+        colabSecret: effectiveSecret,
+        gpuLabel,
+        updatedAt: nowIso,
+        updatedBy: req.user.email,
+      },
+      { merge: true }
+    );
+
+  return res.json({
+    ok: true,
+    colabUrl: rawUrl,
+    hasWorkerSecret: Boolean(effectiveSecret),
+    gpuLabel,
+    updatedAt: nowIso,
+  });
+});
+
+app.get('/api/photo-jobs/:jobId', verifyIdTokenMiddleware, async (req, res) => {
+  const jobId = String(req.params.jobId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!jobId) {
+    return res.status(400).json({ ok: false, error: 'ID de tarefa inválido.' });
+  }
+  const cfg = await getStoredApiConfig();
+  if (!cfg.colabUrl || !isAllowedColabUrl(cfg.colabUrl)) {
+    return res.status(200).json({ ok: false, status: 'error', error: 'GPU Colab desconectada.' });
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    const resp = await fetch(`${cfg.colabUrl}/jobs/${jobId}`, {
+      headers: cfg.colabSecret ? { 'X-Mind-Worker-Key': cfg.colabSecret } : {},
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!resp.ok) {
+      return res.status(200).json({
+        ok: false,
+        status: resp.status === 404 ? 'error' : 'retry',
+        error: `O Colab retornou status ${resp.status}.`,
+      });
+    }
+    const data = await resp.json();
+    return res.json(data);
+  } catch {
+    return res.status(200).json({ ok: true, status: 'retry' });
+  }
 });
 
 app.post('/api/admin/gemini-key', verifyAdminMiddleware, async (req, res) => {
@@ -520,6 +680,63 @@ app.post('/api/edit-photo', verifyIdTokenMiddleware, photoEditRateLimiter, async
   }
 
   const storedCfg = await getStoredApiConfig();
+
+  if (model === 'colab-gpu') {
+    if (!storedCfg.colabUrl || !isAllowedColabUrl(storedCfg.colabUrl)) {
+      return res.status(200).json({
+        ok: false,
+        code: 'COLAB_NOT_CONFIGURED',
+        message:
+          'GPU Colab Pro ainda não conectada. Baixe o notebook de fotos na engrenagem (⚙️), rode as 3 células no Colab Pro com Execução em segundo plano e salve a URL + Chave.',
+      });
+    }
+    const translatedPrompt = await translatePromptToEnglish(cleanPrompt);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25_000);
+    try {
+      const resp = await fetch(`${storedCfg.colabUrl}/jobs`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(storedCfg.colabSecret ? { 'X-Mind-Worker-Key': storedCfg.colabSecret } : {}),
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          imageDataUrl,
+          prompt: translatedPrompt,
+          steps: 16,
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data?.ok || !data?.jobId) {
+        return res.status(200).json({
+          ok: false,
+          code: 'COLAB_ERROR',
+          message:
+            data?.detail ||
+            data?.error ||
+            `O Colab Pro retornou status ${resp.status}. Verifique se a Célula 3 está rodando.`,
+        });
+      }
+      return res.json({
+        ok: true,
+        asyncJob: true,
+        jobId: data.jobId,
+        translatedPrompt,
+      });
+    } catch (err) {
+      return res.status(200).json({
+        ok: false,
+        code: 'COLAB_UNREACHABLE',
+        message:
+          'O servidor do Colab Pro não respondeu. Verifique se a Célula 3 está em execução e atualize a URL na engrenagem (⚙️).',
+        detail: err?.message || String(err),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const cleanGeminiKey =
     (typeof geminiApiKey === 'string' ? geminiApiKey.trim() : '') || storedCfg.geminiApiKey || '';
 

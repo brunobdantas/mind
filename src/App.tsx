@@ -151,7 +151,7 @@ export default function App() {
   const [photo, setPhoto] = useState<UploadedPhoto | null>(null);
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
-  const [model, setModel] = useState<PhotoEditModel>('gemini-flash');
+  const [model, setModel] = useState<PhotoEditModel>('colab-gpu');
 
   const [geminiApiKey, setGeminiApiKey] = useState<string>(() => {
     try {
@@ -172,12 +172,27 @@ export default function App() {
   const [showOwnHfToken, setShowOwnHfToken] = useState(false);
 
   const [serverApiStatus, setServerApiStatus] = useState<{
+    colabConfigured: boolean;
+    gpuLabel: string;
     geminiConfigured: boolean;
     hfConfigured: boolean;
     hfAccount: string;
-  }>({ geminiConfigured: false, hfConfigured: false, hfAccount: '' });
+  }>({
+    colabConfigured: false,
+    gpuLabel: '',
+    geminiConfigured: false,
+    hfConfigured: false,
+    hfAccount: '',
+  });
 
   const [showAdminModal, setShowAdminModal] = useState(false);
+  const [adminColabUrl, setAdminColabUrl] = useState('');
+  const [adminColabSecret, setAdminColabSecret] = useState('');
+  const [hasWorkerSecret, setHasWorkerSecret] = useState(false);
+  const [isSavingAdminColab, setIsSavingAdminColab] = useState(false);
+  const [adminColabStatus, setAdminColabStatus] = useState<{ ok: boolean; text: string } | null>(
+    null
+  );
   const [adminGeminiKey, setAdminGeminiKey] = useState('');
   const [isSavingAdminGemini, setIsSavingAdminGemini] = useState(false);
   const [adminGeminiStatus, setAdminGeminiStatus] = useState<{ ok: boolean; text: string } | null>(
@@ -220,6 +235,8 @@ export default function App() {
       .then((d) => {
         if (d?.ok) {
           setServerApiStatus({
+            colabConfigured: Boolean(d.colabConfigured),
+            gpuLabel: d.gpuLabel || '',
             geminiConfigured: Boolean(d.geminiConfigured),
             hfConfigured: Boolean(d.hfConfigured),
             hfAccount: d.hfAccount || '',
@@ -364,13 +381,15 @@ export default function App() {
 
     setIsEditing(true);
     setStatusMessage(
-      model === 'gemini-pro'
-        ? 'Editando sua foto com Gemini Nano Banana Pro (4 a 10 segundos)...'
-        : model === 'gemini-flash'
-          ? 'Editando sua foto com Gemini Nano Banana (3 a 8 segundos)...'
-          : model === 'flux-kontext'
-            ? 'Editando sua foto com FLUX.1 Kontext Dev (10 a 25 segundos)...'
-            : 'Editando sua foto com Qwen-Image-Edit Fast (6 a 18 segundos)...'
+      model === 'colab-gpu'
+        ? 'Enviando foto para sua GPU Colab Pro (Qwen-Image-Edit 2509)...'
+        : model === 'gemini-pro'
+          ? 'Editando sua foto com Gemini Nano Banana Pro (4 a 10 segundos)...'
+          : model === 'gemini-flash'
+            ? 'Editando sua foto com Gemini Nano Banana (3 a 8 segundos)...'
+            : model === 'flux-kontext'
+              ? 'Editando sua foto com FLUX.1 Kontext Dev (10 a 25 segundos)...'
+              : 'Editando sua foto com Qwen-Image-Edit Fast (6 a 18 segundos)...'
     );
 
     try {
@@ -390,7 +409,55 @@ export default function App() {
       });
 
       const data = await resp.json();
-      if (!resp.ok || !data.ok || !data.editedImageDataUrl) {
+      let finalImageUrl: string | null = data.editedImageDataUrl || null;
+      let finalModelId: string = data.modelId || 'IA de Fotos';
+      const translated: string | null = data.translatedPrompt || null;
+
+      if (resp.ok && data.ok && data.asyncJob && data.jobId) {
+        let retries = 0;
+        let jobError: string | null = null;
+        for (let poll = 0; poll < 120; poll++) {
+          await new Promise((r) => setTimeout(r, 2000));
+          const freshToken = (await auth.currentUser?.getIdToken()) || idToken;
+          const pollResp = await fetch(`/api/photo-jobs/${data.jobId}`, {
+            headers: { Authorization: `Bearer ${freshToken}` },
+          });
+          const jobData = await pollResp.json();
+          if (jobData.status === 'retry') {
+            retries++;
+            if (retries >= 6) {
+              jobError = 'Conexão com o Colab Pro interrompida durante o ajuste da foto.';
+              break;
+            }
+            continue;
+          }
+          retries = 0;
+          if (!jobData.ok || jobData.status === 'error') {
+            jobError = jobData.error || 'Erro ao editar foto na GPU Colab Pro.';
+            break;
+          }
+          if (jobData.status === 'queued') {
+            setStatusMessage('Na fila da GPU Colab Pro...');
+          } else if (jobData.status === 'running') {
+            const stepText =
+              jobData.step && jobData.totalSteps
+                ? `passo ${jobData.step}/${jobData.totalSteps} (${jobData.progress || 0}%)`
+                : `${jobData.progress || 10}%`;
+            setStatusMessage(`Editando foto em alta qualidade na GPU Colab Pro · ${stepText}...`);
+          } else if (jobData.status === 'done' && jobData.editedImageDataUrl) {
+            finalImageUrl = jobData.editedImageDataUrl;
+            if (jobData.modelId) finalModelId = jobData.modelId;
+            break;
+          }
+        }
+        if (!finalImageUrl) {
+          setErrorBanner(
+            jobError || 'A edição na GPU Colab Pro demorou demais ou foi interrompida.'
+          );
+          setStatusMessage(null);
+          return;
+        }
+      } else if (!resp.ok || !data.ok || !finalImageUrl) {
         setErrorBanner(
           data.message ||
             data.error ||
@@ -400,13 +467,13 @@ export default function App() {
         return;
       }
 
-      setEditedImageUrl(data.editedImageDataUrl);
-      setLastModelUsed(data.modelId || 'IA de Fotos');
-      setLastTranslatedPrompt(data.translatedPrompt || null);
+      setEditedImageUrl(finalImageUrl);
+      setLastModelUsed(finalModelId);
+      setLastTranslatedPrompt(translated);
       setViewMode('compare');
       setComparePos(50);
       setStatusMessage(
-        `Foto ajustada com ${data.modelId || 'IA'}! Arraste a barra para comparar Antes e Depois.`
+        `Foto ajustada com ${finalModelId}! Arraste a barra para comparar Antes e Depois.`
       );
     } catch (err: unknown) {
       setErrorBanner(
@@ -530,6 +597,8 @@ export default function App() {
 
   const handleOpenAdminModal = async () => {
     setShowAdminModal(true);
+    setAdminColabStatus(null);
+    setAdminColabSecret('');
     setAdminGeminiStatus(null);
     setAdminGeminiKey('');
     setAdminHfStatus(null);
@@ -542,11 +611,21 @@ export default function App() {
       });
       const data = await resp.json();
       if (data.ok) {
+        setAdminColabUrl(data.colabUrl || '');
+        setHasWorkerSecret(Boolean(data.hasWorkerSecret));
         setServerApiStatus({
+          colabConfigured: Boolean(data.colabUrl),
+          gpuLabel: data.gpuLabel || '',
           geminiConfigured: Boolean(data.hasGeminiKey),
           hfConfigured: Boolean(data.hasHfToken),
           hfAccount: data.hfAccount || '',
         });
+        if (data.colabUrl) {
+          setAdminColabStatus({
+            ok: true,
+            text: `GPU Colab Pro conectada: ${data.gpuLabel || 'Online'}${data.hasWorkerSecret ? ' · Chave protegida' : ''}`,
+          });
+        }
         if (data.hasGeminiKey) {
           setAdminGeminiStatus({
             ok: true,
@@ -562,6 +641,53 @@ export default function App() {
       }
     } catch {
       // ignore
+    }
+  };
+
+  const handleSaveAdminColab = async (nextUrl: string) => {
+    if (!auth.currentUser) return;
+    setIsSavingAdminColab(true);
+    setAdminColabStatus(null);
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      const resp = await fetch('/api/admin/gpu-config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          colabUrl: nextUrl.trim(),
+          colabSecret: adminColabSecret.trim(),
+        }),
+      });
+      const data = await resp.json();
+      if (data.ok) {
+        setAdminColabUrl(data.colabUrl || '');
+        setAdminColabSecret('');
+        setHasWorkerSecret(Boolean(data.hasWorkerSecret));
+        const active = Boolean(data.colabUrl);
+        setServerApiStatus((prev) => ({
+          ...prev,
+          colabConfigured: active,
+          gpuLabel: data.gpuLabel || '',
+        }));
+        setAdminColabStatus({
+          ok: true,
+          text: active
+            ? `Colab Pro ativado! GPU: ${data.gpuLabel || 'Conectada'}`
+            : 'GPU Colab Pro desconectada.',
+        });
+      } else {
+        setAdminColabStatus({
+          ok: false,
+          text: data.error || 'Não foi possível conectar ao Colab Pro.',
+        });
+      }
+    } catch {
+      setAdminColabStatus({ ok: false, text: 'Erro de rede ao conectar ao Colab Pro.' });
+    } finally {
+      setIsSavingAdminColab(false);
     }
   };
 
@@ -706,7 +832,9 @@ export default function App() {
               >
                 <span
                   className={`w-2 h-2 rounded-full ${
-                    serverApiStatus.geminiConfigured || serverApiStatus.hfConfigured
+                    serverApiStatus.colabConfigured ||
+                    serverApiStatus.geminiConfigured ||
+                    serverApiStatus.hfConfigured
                       ? 'bg-emerald-400'
                       : 'bg-amber-400'
                   }`}
@@ -740,14 +868,14 @@ export default function App() {
         </div>
       </header>
 
-      {/* Admin API Keys Modal */}
+      {/* Admin API & GPU Modal */}
       {showAdminModal && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="w-full max-w-md rounded-2xl bg-[#11131c] border border-white/15 p-5 space-y-5 shadow-2xl my-auto">
+          <div className="w-full max-w-md rounded-2xl bg-[#11131c] border border-white/15 p-5 space-y-4 shadow-2xl my-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
                 <Settings className="w-4 h-4 text-amber-400" />
-                Chaves de IA do Servidor
+                GPU & Chaves de IA do Servidor
               </h3>
               <button
                 type="button"
@@ -758,11 +886,92 @@ export default function App() {
               </button>
             </div>
 
-            {/* 1. Gemini API Key */}
-            <div className="rounded-xl bg-white/[0.03] border border-amber-400/25 p-4 space-y-3">
+            {/* 1. Colab Pro GPU (Photo Editor) */}
+            <div className="rounded-xl bg-white/[0.03] border border-emerald-400/35 p-4 space-y-3">
+              <div>
+                <h4 className="text-xs font-bold text-emerald-300">
+                  1. GPU Google Colab Pro · Fotos (Recomendado · Sem Cota)
+                </h4>
+                <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                  Roda <strong className="text-slate-200">Qwen-Image-Edit 2509</strong> na sua GPU
+                  L4/A100. Ative <em>Execução em segundo plano</em> no Colab Pro para usar pelo
+                  celular sem desconectar.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <a
+                  href="/api/colab-notebook"
+                  download="mind-colab-fotos.ipynb"
+                  className="px-3 py-1.5 rounded-lg bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 font-semibold text-xs hover:bg-emerald-500/30 inline-flex items-center gap-1.5 transition"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Baixar Notebook de Fotos
+                </a>
+                <a
+                  href="https://colab.research.google.com/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition"
+                >
+                  Abrir Colab
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              </div>
+              <input
+                type="url"
+                value={adminColabUrl}
+                onChange={(e) => setAdminColabUrl(e.target.value)}
+                placeholder="URL da Célula 3 (https://xxxx.trycloudflare.com)"
+                className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
+              />
+              <input
+                type="password"
+                value={adminColabSecret}
+                onChange={(e) => setAdminColabSecret(e.target.value)}
+                placeholder={
+                  hasWorkerSecret
+                    ? 'Chave Secreta já salva (deixe vazio para manter ou cole nova)'
+                    : 'Cole a Chave Secreta da Célula 3'
+                }
+                className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
+              />
+              {adminColabStatus && (
+                <p
+                  className={`text-xs font-medium rounded-xl px-3 py-2 border ${
+                    adminColabStatus.ok
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {adminColabStatus.text}
+                </p>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={isSavingAdminColab}
+                  onClick={() => handleSaveAdminColab('')}
+                  className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-rose-500/20 text-xs font-semibold text-slate-300 hover:text-rose-200 transition cursor-pointer"
+                >
+                  Desativar
+                </button>
+                <button
+                  type="button"
+                  disabled={isSavingAdminColab || !adminColabUrl.trim()}
+                  onClick={() => handleSaveAdminColab(adminColabUrl)}
+                  className="px-4 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isSavingAdminColab && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Testar e Ativar Colab
+                </button>
+              </div>
+            </div>
+
+            {/* 2. Gemini API Key */}
+            <div className="rounded-xl bg-white/[0.03] border border-white/10 p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h4 className="text-xs font-bold text-amber-200">
-                  1. Google AI Studio · Gemini Nano Banana (Recomendado)
+                  2. Google AI Studio · Gemini (Opcional · Pago por uso)
                 </h4>
                 <a
                   href="https://aistudio.google.com/apikey"
@@ -1023,6 +1232,36 @@ export default function App() {
                 <div className="grid grid-cols-1 gap-2">
                   <button
                     type="button"
+                    onClick={() => setModel('colab-gpu')}
+                    className={`text-left p-3 rounded-xl border transition cursor-pointer ${
+                      model === 'colab-gpu'
+                        ? 'bg-emerald-500/10 border-emerald-400/60 text-white'
+                        : 'bg-[#090a0f] border-white/10 text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold">
+                        Colab Pro GPU · Qwen-Image-Edit 2509 (Recomendado)
+                      </span>
+                      <span
+                        className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                          serverApiStatus.colabConfigured
+                            ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                            : 'bg-amber-500/15 text-amber-300 border border-amber-400/30'
+                        }`}
+                      >
+                        {serverApiStatus.colabConfigured
+                          ? serverApiStatus.gpuLabel || 'Online'
+                          : 'Conectar'}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      Usa sua GPU L4/A100 do Colab Pro (com Execução em segundo plano) · Sem limite de cota
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => setModel('gemini-flash')}
                     className={`text-left p-3 rounded-xl border transition cursor-pointer ${
                       model === 'gemini-flash'
@@ -1032,14 +1271,14 @@ export default function App() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold">
-                        Gemini Nano Banana · Google AI (Recomendado)
+                        Gemini Nano Banana · Google AI
                       </span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
-                        ~4s · PT-BR
+                      <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-white/10 text-slate-300 border border-white/15">
+                        ~4s · API
                       </span>
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
-                      Entende português nativo, mantém o rosto idêntico e não depende da fila ZeroGPU
+                      Entende português nativo, mantém o rosto idêntico (requer billing no AI Studio)
                     </div>
                   </button>
 
@@ -1054,14 +1293,14 @@ export default function App() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold">
-                        Gemini Nano Banana Pro · Qualidade Máxima
+                        Gemini Nano Banana Pro · Studio
                       </span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-indigo-500/20 text-indigo-200 border border-indigo-400/30">
-                        Studio Pro
+                      <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-white/10 text-slate-300 border border-white/15">
+                        API Pro
                       </span>
                     </div>
                     <div className="text-xs text-slate-400 mt-0.5">
-                      Edições complexas, fotorrealismo de estúdio e alta fidelidade de detalhes
+                      Edições complexas, fotorrealismo de estúdio (requer billing no AI Studio)
                     </div>
                   </button>
 
@@ -1106,8 +1345,58 @@ export default function App() {
                   </button>
                 </div>
 
-                {/* API Key bar */}
-                {model === 'gemini-flash' || model === 'gemini-pro' ? (
+                {/* API / GPU bar */}
+                {model === 'colab-gpu' ? (
+                  <div className="pt-1">
+                    {serverApiStatus.colabConfigured ? (
+                      <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-200">
+                        <span>
+                          GPU Colab Pro conectada ({serverApiStatus.gpuLabel || 'Online'}) — pronto
+                          para editar!
+                        </span>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={handleOpenAdminModal}
+                            className="text-amber-300 hover:text-amber-200 underline shrink-0 cursor-pointer"
+                          >
+                            Alterar
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="p-3 rounded-xl bg-emerald-500/5 border border-emerald-400/25 space-y-2">
+                        <div className="text-xs font-semibold text-emerald-200">
+                          Conecte sua GPU do Colab Pro em 3 cliques
+                        </div>
+                        <p className="text-[11px] text-slate-400 leading-relaxed">
+                          Baixe o notebook de fotos, abra no Colab Pro (GPU L4/A100 + Execução em
+                          segundo plano) e cole a URL + Chave na engrenagem (⚙️).
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <a
+                            href="/api/colab-notebook"
+                            download="mind-colab-fotos.ipynb"
+                            className="px-3 py-1.5 rounded-lg bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 font-semibold text-xs hover:bg-emerald-500/30 inline-flex items-center gap-1.5 transition"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            Baixar Notebook (.ipynb)
+                          </a>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={handleOpenAdminModal}
+                              className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition cursor-pointer"
+                            >
+                              <Settings className="w-3.5 h-3.5" />
+                              Colar URL & Chave
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : model === 'gemini-flash' || model === 'gemini-pro' ? (
                   <div className="pt-1">
                     {serverApiStatus.geminiConfigured && !showOwnGeminiKey && !geminiApiKey.trim() ? (
                       <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-200">

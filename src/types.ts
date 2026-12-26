@@ -1,4 +1,5 @@
 export type PhotoEditModel =
+  | 'colab-gpu'
   | 'gemini-flash'
   | 'gemini-pro'
   | 'qwen-edit-fast'
