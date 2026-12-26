@@ -1,4 +1,9 @@
-export type VideoEngine = 'studio-local' | 'hf-ltx-video' | 'hf-wan-22' | 'colab-gpu';
+export type VideoEngine =
+  | 'studio-local'
+  | 'hf-ltx-video'
+  | 'hf-wan-22'
+  | 'colab-gpu'
+  | 'talking-photo';
 export type AspectRatio = '16:9' | '9:16' | '1:1';
 export type MotionStyle = 'cinematic' | 'dynamic' | 'dramatic' | 'editorial';
 export type ColorGrade = 'auto' | 'golden' | 'neon' | 'vintage' | 'noir' | 'vibrant' | 'clean';

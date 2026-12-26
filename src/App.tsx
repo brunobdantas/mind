@@ -25,11 +25,13 @@ import {
   Loader2,
   LogIn,
   LogOut,
+  Mic,
   Play,
   Search,
   Settings,
   Sparkles,
   Trash2,
+  Volume2,
   Wand2,
   X,
 } from 'lucide-react';
@@ -56,6 +58,7 @@ import { analyzePromptLocally } from './utils/promptDirector';
 import {
   compressDataUrl,
   extractLastFrameDataUrl,
+  muxVideoWithAudio,
   preparePhotoItem,
   renderCinematicVideo,
   splitPromptIntoScenes,
@@ -100,6 +103,21 @@ const MOTION_STYLES: { id: MotionStyle; label: string }[] = [
   { id: 'dynamic', label: 'Dinâmico' },
   { id: 'dramatic', label: 'Dramático (Slow)' },
   { id: 'editorial', label: 'Editorial' },
+];
+
+const PT_VOICES = [
+  { id: 'pt-BR-AntonioNeural', label: 'Antonio (Masculina Natural)' },
+  { id: 'pt-BR-FabioNeural', label: 'Fábio (Apresentador / Locutor)' },
+  { id: 'pt-BR-FranciscaNeural', label: 'Francisca (Feminina Natural)' },
+  { id: 'pt-BR-ThalitaMultilingualNeural', label: 'Thalita (Jovem Expressiva)' },
+];
+
+const TALKING_EMOTIONS = [
+  { id: 'Happiness', label: 'Alegre / Sorridente' },
+  { id: 'Neutral', label: 'Natural / Neutro' },
+  { id: 'Surprise', label: 'Surpreso' },
+  { id: 'Sadness', label: 'Sério / Emocionado' },
+  { id: 'Anger', label: 'Intenso / Bravo' },
 ];
 
 export default function App() {
@@ -158,6 +176,11 @@ export default function App() {
   const [directorMode, setDirectorMode] = useState<boolean>(false);
   const [composedSceneUrl, setComposedSceneUrl] = useState<string | null>(null);
   const [isComposingScene, setIsComposingScene] = useState<boolean>(false);
+  const [voiceId, setVoiceId] = useState<string>('pt-BR-AntonioNeural');
+  const [talkingEmotion, setTalkingEmotion] = useState<string>('Happiness');
+  const [narrationText, setNarrationText] = useState<string>('');
+  const [voicePreviewUrl, setVoicePreviewUrl] = useState<string | null>(null);
+  const [isGeneratingVoice, setIsGeneratingVoice] = useState<boolean>(false);
 
   const formatClock = (sec: number): string => {
     const s = Math.max(0, Math.floor(sec));
@@ -345,6 +368,7 @@ export default function App() {
       colorGrade?: ColorGrade;
       durationSec?: number;
       showCaption?: boolean;
+      narrationAudioUrl?: string;
     }
   ) => {
     const activeAspect = opts?.aspectRatio ?? aspectRatio;
@@ -371,7 +395,7 @@ export default function App() {
       durationSec: activeDuration,
       showCaption: activeCaption,
       onProgress: (p) => {
-        setProgress(p);
+        setProgress(opts?.narrationAudioUrl ? Math.round(p * 0.85) : p);
         if (p >= 5 && p < 100) {
           const elapsed = (Date.now() - localStartMs) / 1000;
           setEtaSeconds(Math.max(1, Math.round((elapsed / p) * (100 - p))));
@@ -379,13 +403,43 @@ export default function App() {
       },
     });
 
+    let finalUrl = result.url;
+    let finalExt = result.extension;
+    let narrated = false;
+
+    if (opts?.narrationAudioUrl) {
+      try {
+        setStatusMessage('Mixando narração em português no vídeo...');
+        setProgress(88);
+        const muxed = await muxVideoWithAudio(finalUrl, opts.narrationAudioUrl, (p) => {
+          setProgress(88 + Math.round(p * 0.12));
+        });
+        if (finalUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(finalUrl);
+        }
+        finalUrl = muxed.url;
+        finalExt = muxed.extension;
+        narrated = true;
+      } catch (muxErr) {
+        console.warn('Local render audio mux fallback:', muxErr);
+        setErrorBanner(
+          'O vídeo foi gerado, mas seu navegador bloqueou a mixagem automática da narração. Você pode ouvir a voz no player.'
+        );
+      }
+    }
+
     if (videoUrl && videoUrl.startsWith('blob:')) {
       URL.revokeObjectURL(videoUrl);
     }
-    setVideoUrl(result.url);
-    setVideoExtension(result.extension);
+    setVideoUrl(finalUrl);
+    setVideoExtension(finalExt);
+    setProgress(100);
     setSavedNotice(false);
-    setStatusMessage('Vídeo pronto! Você já pode assistir, baixar ou salvar na sua galeria.');
+    setStatusMessage(
+      narrated
+        ? 'Vídeo com narração PT-BR pronto! Você já pode assistir, baixar ou salvar na sua galeria.'
+        : 'Vídeo pronto! Você já pode assistir, baixar ou salvar na sua galeria.'
+    );
   };
 
   const handleSearchReferences = async () => {
@@ -661,13 +715,54 @@ export default function App() {
     }
   };
 
+  const requestVoiceAudio = async (text: string, idToken: string): Promise<string> => {
+    const resp = await fetch('/api/tts-preview', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ text: text.trim(), voice: voiceId }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok || !data.audioDataUrl) {
+      throw new Error(data.error || 'Não foi possível gerar a voz em português.');
+    }
+    return data.audioDataUrl as string;
+  };
+
+  const handlePreviewVoice = async (textOverride?: string) => {
+    const targetText = (textOverride ?? (engine === 'talking-photo' ? prompt : narrationText)).trim();
+    if (targetText.length < 2) {
+      setErrorBanner('Escreva primeiro a fala em português para ouvir a prévia da voz.');
+      return;
+    }
+    setErrorBanner(null);
+    const idToken = await ensureAuthTokenForAi();
+    if (!idToken) return;
+
+    setIsGeneratingVoice(true);
+    try {
+      const audioUrl = await requestVoiceAudio(targetText, idToken);
+      setVoicePreviewUrl(audioUrl);
+    } catch (err: unknown) {
+      setErrorBanner(err instanceof Error ? err.message : 'Erro ao gerar prévia da voz.');
+    } finally {
+      setIsGeneratingVoice(false);
+    }
+  };
+
   const handleGenerateVideo = async () => {
     if (photos.length === 0) {
       setErrorBanner('Envie pelo menos 1 foto antes de gerar o vídeo.');
       return;
     }
     if (prompt.trim().length < 3) {
-      setErrorBanner('Escreva um prompt descrevendo o movimento, clima ou estilo do vídeo.');
+      setErrorBanner(
+        engine === 'talking-photo'
+          ? 'Escreva a fala em português que a pessoa da foto vai dizer.'
+          : 'Escreva um prompt descrevendo o movimento, clima ou estilo do vídeo.'
+      );
       return;
     }
 
@@ -677,7 +772,9 @@ export default function App() {
     setGeneratedClips([]);
 
     let aiIdToken: string | null = null;
-    if (engine !== 'studio-local') {
+    const needsAuth =
+      engine !== 'studio-local' || narrationText.trim().length >= 2;
+    if (needsAuth) {
       aiIdToken = await ensureAuthTokenForAi();
       if (!aiIdToken) return;
     }
@@ -687,18 +784,24 @@ export default function App() {
 
     try {
       if (engine !== 'studio-local' && aiIdToken) {
-        const modelLabel =
-          engine === 'colab-gpu'
+        const isTalkingPhoto = engine === 'talking-photo';
+        const modelLabel = isTalkingPhoto
+          ? 'Foto Falante · Lip-Sync (PT-BR)'
+          : engine === 'colab-gpu'
             ? 'Mind IA HD (Wan 2.2 · Colab GPU)'
             : engine === 'hf-wan-22'
               ? 'Wan 2.2 14B (ZeroGPU)'
               : 'Lightricks LTX-2.5 (ZeroGPU)';
-        const clipCount = Math.max(1, Math.min(4, Math.round(durationSec / 5)));
-        const scenePrompts = splitPromptIntoScenes(prompt.trim(), clipCount);
+        const clipCount = isTalkingPhoto
+          ? 1
+          : Math.max(1, Math.min(4, Math.round(durationSec / 5)));
+        const scenePrompts = isTalkingPhoto
+          ? [prompt.trim()]
+          : splitPromptIntoScenes(prompt.trim(), clipCount);
 
         const firstPhotoHd = photos[0].aiDataUrl || photos[0].frameDataUrl;
         let initialSceneFrame = firstPhotoHd;
-        if (directorMode && engine !== 'colab-gpu') {
+        if (directorMode && engine !== 'colab-gpu' && !isTalkingPhoto) {
           if (composedSceneUrl) {
             initialSceneFrame = composedSceneUrl;
           } else {
@@ -726,7 +829,7 @@ export default function App() {
         let partialStopWarning: string | null = null;
 
         for (let i = 0; i < clipCount; i++) {
-          const baseOffset = directorMode && engine !== 'colab-gpu' ? 20 : 5;
+          const baseOffset = directorMode && engine !== 'colab-gpu' && !isTalkingPhoto ? 20 : 5;
           const span = 85 - baseOffset;
           const clipStartPct = baseOffset + Math.round((i / clipCount) * span);
           const clipEndPct = baseOffset + Math.round(((i + 0.9) / clipCount) * span);
@@ -745,12 +848,14 @@ export default function App() {
               : '';
 
           setStatusMessage(
-            clipCount > 1
-              ? `Gerando clipe ${i + 1} de ${clipCount} (${(i + 1) * 5}s) no ${modelLabel}...`
-              : `Gerando vídeo de 5s no ${modelLabel}... (30 a 60 segundos)`
+            isTalkingPhoto
+              ? 'Gerando voz neural em português e sincronizando lábios na foto...'
+              : clipCount > 1
+                ? `Gerando clipe ${i + 1} de ${clipCount} (${(i + 1) * 5}s) no ${modelLabel}...`
+                : `Gerando vídeo de 5s no ${modelLabel}... (30 a 60 segundos)`
           );
           if (engine !== 'colab-gpu') {
-            setEtaSeconds((clipCount - i) * 38);
+            setEtaSeconds(isTalkingPhoto ? 35 : (clipCount - i) * 38);
           }
 
           const ticker = window.setInterval(() => {
@@ -772,6 +877,8 @@ export default function App() {
                 aspectRatio,
                 durationSec: 5,
                 hfToken: hfToken.trim(),
+                voice: voiceId,
+                emotion: talkingEmotion,
               }),
             });
 
@@ -779,6 +886,7 @@ export default function App() {
             let resolvedVideoUrl: string | null = data.videoDataUrl || null;
             let resolvedModelId: string | null = data.modelId || null;
             if (data.enhancedPrompt) lastEnhanced = data.enhancedPrompt;
+            if (data.audioDataUrl) setVoicePreviewUrl(data.audioDataUrl);
 
             if (resp.ok && data.ok && data.asyncJob && data.jobId) {
               window.clearInterval(ticker);
@@ -902,20 +1010,47 @@ export default function App() {
           URL.revokeObjectURL(videoUrl);
         }
 
+        let finalVideoUrl = clips[0];
+        let finalExt = 'mp4';
+
         if (clips.length === 1) {
-          setVideoUrl(clips[0]);
-          setVideoExtension('mp4');
-          setProgress(100);
+          setProgress(90);
         } else {
           setStatusMessage(`Unindo ${clips.length} clipes em um único vídeo contínuo...`);
-          setProgress(88);
+          setProgress(86);
           const stitched = await stitchVideoClips(clips, (p) => {
-            setProgress(88 + Math.round(p * 0.12));
+            setProgress(86 + Math.round(p * 0.08));
           });
-          setVideoUrl(stitched.url);
-          setVideoExtension(stitched.extension);
+          finalVideoUrl = stitched.url;
+          finalExt = stitched.extension;
         }
 
+        let narrated = false;
+        if (!isTalkingPhoto && engine !== 'hf-ltx-video' && narrationText.trim().length >= 2) {
+          try {
+            setStatusMessage('Gerando voz neural em português e mixando no vídeo...');
+            setProgress(94);
+            const audioUrl = await requestVoiceAudio(narrationText.trim(), aiIdToken);
+            setVoicePreviewUrl(audioUrl);
+            const muxed = await muxVideoWithAudio(finalVideoUrl, audioUrl, (p) => {
+              setProgress(94 + Math.round(p * 0.06));
+            });
+            if (finalVideoUrl.startsWith('blob:')) {
+              URL.revokeObjectURL(finalVideoUrl);
+            }
+            finalVideoUrl = muxed.url;
+            finalExt = muxed.extension;
+            narrated = true;
+          } catch (muxErr) {
+            console.warn('Audio mux fallback:', muxErr);
+            partialStopWarning =
+              'O vídeo foi gerado com sucesso, mas seu navegador bloqueou a mixagem automática da narração. Você ainda pode ouvir a voz gerada no player abaixo.';
+          }
+        }
+
+        setVideoUrl(finalVideoUrl);
+        setVideoExtension(finalExt);
+        setProgress(100);
         setLastDirection(analyzePromptLocally(prompt));
         if (lastEnhanced) setEnhancedPromptUsed(lastEnhanced);
         setSavedNotice(false);
@@ -923,16 +1058,27 @@ export default function App() {
           setErrorBanner(partialStopWarning);
         }
         setStatusMessage(
-          clips.length > 1
-            ? `Vídeo contínuo de ~${clips.length * 5}s pronto (${clips.length} clipes encadeados no ${lastModelId})! Você já pode assistir, baixar ou salvar na galeria.`
-            : `Vídeo gerado por IA real (${lastModelId})! Você já pode assistir, baixar ou salvar na galeria.`
+          isTalkingPhoto
+            ? `Foto Falante pronta (${lastModelId})! Assista com som ligado, baixe ou salve na galeria.`
+            : clips.length > 1
+              ? `Vídeo contínuo de ~${clips.length * 5}s pronto (${clips.length} clipes no ${lastModelId}${narrated ? ' + Voz PT-BR' : ''})!`
+              : `Vídeo gerado por IA real (${lastModelId}${narrated ? ' + Voz PT-BR' : ''})! Você já pode assistir, baixar ou salvar na galeria.`
         );
         return;
       }
 
+      let localNarrationUrl: string | undefined;
+      if (narrationText.trim().length >= 2 && aiIdToken) {
+        setStatusMessage('Gerando voz neural em português (0 GPU)...');
+        setProgress(8);
+        localNarrationUrl = await requestVoiceAudio(narrationText.trim(), aiIdToken);
+        setVoicePreviewUrl(localNarrationUrl);
+      }
+
       await runLocalRender(
         photos.map((p) => p.previewUrl),
-        prompt.trim()
+        prompt.trim(),
+        localNarrationUrl ? { narrationAudioUrl: localNarrationUrl } : undefined
       );
     } catch (err: unknown) {
       setErrorBanner(
@@ -982,7 +1128,7 @@ export default function App() {
         ownerId: currentUser.uid,
         title: safeTitle,
         prompt: prompt.trim().slice(0, 5000),
-        engine,
+        engine: engine === 'talking-photo' ? 'hf-wan-22' : engine,
         aspectRatio,
         motionStyle,
         colorGrade,
@@ -1626,11 +1772,19 @@ export default function App() {
               <div className="rounded-2xl bg-[#11131c] border border-white/10 p-5 space-y-4">
                 <div>
                   <h2 className="text-base font-bold text-white flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-amber-400" />
-                    2. Descreva o Vídeo (Prompt)
+                    {engine === 'talking-photo' ? (
+                      <Mic className="w-4 h-4 text-amber-400" />
+                    ) : (
+                      <Sparkles className="w-4 h-4 text-amber-400" />
+                    )}
+                    {engine === 'talking-photo'
+                      ? '2. Fala em Português (Foto Falante)'
+                      : '2. Descreva o Vídeo (Prompt)'}
                   </h2>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Diga o movimento de câmera, clima, iluminação ou efeitos desejados.
+                    {engine === 'talking-photo'
+                      ? 'Escreva exatamente o que a pessoa da foto vai falar com sincronia labial (estilo Deep Synth).'
+                      : 'Diga o movimento de câmera, clima, iluminação ou efeitos desejados.'}
                   </p>
                 </div>
 
@@ -1647,33 +1801,139 @@ export default function App() {
                   <textarea
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
-                    maxLength={5000}
+                    maxLength={engine === 'talking-photo' ? 600 : 5000}
                     rows={4}
-                    placeholder="Ex.: Zoom cinematográfico suave com luz dourada de pôr do sol e brilho mágico flutuando..."
+                    placeholder={
+                      engine === 'talking-photo'
+                        ? 'Ex.: Olá pessoal! Bem-vindos ao meu programa, hoje temos uma novidade incrível para vocês!'
+                        : 'Ex.: Zoom cinematográfico suave com luz dourada de pôr do sol e brilho mágico flutuando...'
+                    }
                     className="w-full rounded-xl bg-[#090a0f] border border-white/10 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400/60 resize-y"
                   />
                   <div className="flex justify-end text-[11px] text-slate-400">
-                    <span className={prompt.length >= 4800 ? 'text-amber-300 font-medium' : ''}>
-                      {prompt.length.toLocaleString('pt-BR')} / 5.000 caracteres
+                    <span
+                      className={
+                        prompt.length >= (engine === 'talking-photo' ? 540 : 4800)
+                          ? 'text-amber-300 font-medium'
+                          : ''
+                      }
+                    >
+                      {prompt.length.toLocaleString('pt-BR')} /{' '}
+                      {engine === 'talking-photo' ? '600' : '5.000'} caracteres
                     </span>
                   </div>
                 </div>
 
-                <div className="flex flex-wrap gap-1.5">
-                  {PROMPT_PRESETS.map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      onClick={() => {
-                        setPrompt(preset.prompt);
-                        if (!title.trim()) setTitle(preset.label);
-                      }}
-                      className="text-xs px-2.5 py-1 rounded-lg bg-white/5 hover:bg-amber-500/15 hover:text-amber-200 border border-white/10 text-slate-300 transition cursor-pointer"
-                    >
-                      + {preset.label}
-                    </button>
-                  ))}
-                </div>
+                {engine === 'talking-photo' ? (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        {
+                          label: 'Apresentador de TV',
+                          text: 'Boa noite Brasil! Sejam todos muito bem-vindos ao nosso programa de hoje, porque vem aí uma surpresa inesquecível!',
+                        },
+                        {
+                          label: 'Recado Carinhoso',
+                          text: 'Oi, passando aqui só para te desejar um dia maravilhoso, cheio de paz, saúde e boas notícias!',
+                        },
+                        {
+                          label: 'Humor / Meme',
+                          text: 'Gente, para tudo! Vocês não vão acreditar no que acabou de acontecer aqui hoje!',
+                        },
+                      ].map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => {
+                            setPrompt(preset.text);
+                            if (!title.trim()) setTitle(preset.label);
+                          }}
+                          className="text-xs px-2.5 py-1 rounded-lg bg-white/5 hover:bg-amber-500/15 hover:text-amber-200 border border-white/10 text-slate-300 transition cursor-pointer"
+                        >
+                          + {preset.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                          Voz Neural (Português BR)
+                        </label>
+                        <select
+                          value={voiceId}
+                          onChange={(e) => setVoiceId(e.target.value)}
+                          className="w-full rounded-xl bg-[#090a0f] border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400/60"
+                        >
+                          {PT_VOICES.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                          Expressão Facial
+                        </label>
+                        <select
+                          value={talkingEmotion}
+                          onChange={(e) => setTalkingEmotion(e.target.value)}
+                          className="w-full rounded-xl bg-[#090a0f] border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-400/60"
+                        >
+                          {TALKING_EMOTIONS.map((em) => (
+                            <option key={em.id} value={em.id}>
+                              {em.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isGeneratingVoice || prompt.trim().length < 2}
+                        onClick={() => handlePreviewVoice(prompt)}
+                        className="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-50 border border-amber-400/35 text-xs font-semibold text-amber-200 transition inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {isGeneratingVoice ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Volume2 className="w-3.5 h-3.5" />
+                        )}
+                        Ouvir Voz Antes (Grátis · 0 GPU)
+                      </button>
+                      <span className="text-[11px] text-slate-400">
+                        Teste a fala sem gastar cota de GPU
+                      </span>
+                    </div>
+
+                    {voicePreviewUrl && (
+                      <audio
+                        controls
+                        src={voicePreviewUrl}
+                        className="w-full h-9 rounded-lg"
+                      />
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {PROMPT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          setPrompt(preset.prompt);
+                          if (!title.trim()) setTitle(preset.label);
+                        }}
+                        className="text-xs px-2.5 py-1 rounded-lg bg-white/5 hover:bg-amber-500/15 hover:text-amber-200 border border-white/10 text-slate-300 transition cursor-pointer"
+                      >
+                        + {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Engine & Video Options */}
@@ -1685,6 +1945,39 @@ export default function App() {
 
                 <div className="space-y-2">
                   <div className="grid grid-cols-1 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEngine('talking-photo');
+                      }}
+                      className={`text-left p-3 rounded-xl border transition cursor-pointer ${
+                        engine === 'talking-photo'
+                          ? 'bg-amber-500/10 border-amber-400/60 text-white'
+                          : 'bg-[#090a0f] border-white/10 text-slate-300 hover:border-white/25'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold flex items-center gap-1.5">
+                          <Mic className="w-3.5 h-3.5 text-amber-400" />
+                          Foto Falante · Estilo Deep Synth (Voz PT-BR + Lip-Sync)
+                        </span>
+                        <span
+                          className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                            serverGpuStatus.hfConfigured || hfToken.trim()
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                              : 'bg-amber-500/15 text-amber-300 border border-amber-400/30'
+                          }`}
+                        >
+                          {serverGpuStatus.hfConfigured || hfToken.trim()
+                            ? 'Online'
+                            : 'ZeroGPU'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-400 mt-0.5">
+                        A pessoa da foto fala seu texto em português com sincronia labial e voz neural (prévia 0 GPU)
+                      </div>
+                    </button>
+
                     <button
                       type="button"
                       onClick={() => {
@@ -1715,7 +2008,7 @@ export default function App() {
                         </span>
                       </div>
                       <div className="text-xs text-slate-400 mt-0.5">
-                        100% nuvem (funciona no celular sem Colab) · Máximo realismo + Foto Inicial → Final
+                        100% nuvem (funciona no celular sem Colab) · Máximo realismo + Narração PT-BR opcional
                       </div>
                     </button>
 
@@ -1764,12 +2057,14 @@ export default function App() {
                     >
                       <div className="text-sm font-semibold">Slideshow Cinematográfico</div>
                       <div className="text-xs text-slate-400 mt-0.5">
-                        Animação instantânea no navegador com movimentos de câmera e filtros
+                        Animação instantânea no navegador com movimentos de câmera e narração PT-BR opcional
                       </div>
                     </button>
                   </div>
 
-                  {(engine === 'hf-ltx-video' || engine === 'hf-wan-22') && (
+                  {(engine === 'hf-ltx-video' ||
+                    engine === 'hf-wan-22' ||
+                    engine === 'talking-photo') && (
                     <div className="pt-1">
                       {serverGpuStatus.hfConfigured && !showOwnHfToken && !hfToken.trim() ? (
                         <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-200">
@@ -1943,7 +2238,13 @@ export default function App() {
                   </div>
                 )}
 
-                {engine !== 'studio-local' ? (
+                {engine === 'talking-photo' ? (
+                  <div className="p-3 rounded-xl bg-amber-500/5 border border-amber-400/20 text-[11px] text-slate-300 leading-relaxed">
+                    <span className="font-semibold text-amber-200">Duração automática:</span> o
+                    vídeo acompanha o tempo exato da fala em português (ideal entre 5 e 15 segundos
+                    para melhor sincronia labial).
+                  </div>
+                ) : engine !== 'studio-local' ? (
                   <div className="space-y-2">
                     <div className="flex justify-between text-xs text-slate-400">
                       <span>Duração (Geração Encadeada)</span>
@@ -1999,6 +2300,67 @@ export default function App() {
                       />
                       Legenda sutil
                     </label>
+                  </div>
+                )}
+
+                {(engine === 'hf-wan-22' ||
+                  engine === 'colab-gpu' ||
+                  engine === 'studio-local') && (
+                  <div className="p-3.5 rounded-xl bg-emerald-500/5 border border-emerald-400/25 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                        <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
+                        Narração / Voz em Português (Opcional)
+                      </div>
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/30 font-semibold">
+                        Grátis · 0 GPU
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      Adicione uma locução neural em PT-BR ao vídeo sem gastar cota extra de GPU.
+                      Deixe em branco para gerar sem áudio.
+                    </p>
+                    <textarea
+                      value={narrationText}
+                      onChange={(e) => setNarrationText(e.target.value)}
+                      maxLength={600}
+                      rows={2}
+                      placeholder="Ex.: Olha só esse momento incrível que acabou de ganhar vida..."
+                      className="w-full rounded-xl bg-[#090a0f] border border-white/10 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60 resize-y"
+                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={voiceId}
+                        onChange={(e) => setVoiceId(e.target.value)}
+                        className="flex-1 min-w-[160px] rounded-xl bg-[#090a0f] border border-white/10 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-emerald-400/60"
+                      >
+                        {PT_VOICES.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={isGeneratingVoice || narrationText.trim().length < 2}
+                        onClick={() => handlePreviewVoice(narrationText)}
+                        className="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 border border-emerald-400/35 text-xs font-semibold text-emerald-200 transition inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {isGeneratingVoice ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Volume2 className="w-3.5 h-3.5" />
+                        )}
+                        Ouvir Voz
+                      </button>
+                    </div>
+                    {voicePreviewUrl && (
+                      <audio
+                        controls
+                        src={voicePreviewUrl}
+                        className="w-full h-9 rounded-lg"
+                      />
+                    )}
                   </div>
                 )}
 

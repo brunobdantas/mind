@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client, handle_file } from '@gradio/client';
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { initializeApp as initializeAdminApp, getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
@@ -228,6 +229,75 @@ function extractYouTubeId(input) {
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, database: firebaseConfig.firestoreDatabaseId });
+});
+
+const ALLOWED_PT_VOICES = new Set([
+  'pt-BR-AntonioNeural',
+  'pt-BR-FabioNeural',
+  'pt-BR-FranciscaNeural',
+  'pt-BR-ThalitaMultilingualNeural',
+]);
+
+async function synthesizePortugueseSpeech(text, voice = 'pt-BR-AntonioNeural') {
+  const cleanText = String(text || '').trim().slice(0, 600);
+  if (cleanText.length < 2) {
+    throw new Error('Digite um texto com pelo menos 2 caracteres para a voz.');
+  }
+  const safeVoice = ALLOWED_PT_VOICES.has(voice) ? voice : 'pt-BR-AntonioNeural';
+
+  try {
+    const tts = new MsEdgeTTS();
+    await tts.setMetadata(safeVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+    const { audioStream } = tts.toStream(cleanText);
+    const chunks = [];
+    for await (const chunk of audioStream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const buf = Buffer.concat(chunks);
+    if (buf.length > 500) {
+      return { buffer: buf, mimeType: 'audio/mpeg', voice: safeVoice, provider: 'edge-neural' };
+    }
+  } catch (err) {
+    console.warn('Edge TTS failed, falling back to Google TTS:', err?.message || err);
+  }
+
+  // Fallback: chunked Google Translate TTS (max ~180 chars per request)
+  const parts = cleanText.match(/.{1,180}(?:\s|$)/g) || [cleanText.slice(0, 180)];
+  const mp3Buffers = [];
+  for (const part of parts.slice(0, 4)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&tl=pt-BR&client=tw-ob&q=${encodeURIComponent(trimmed)}`;
+    const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    if (!r.ok) {
+      throw new Error(`Falha ao gerar áudio em português (${r.status}).`);
+    }
+    mp3Buffers.push(Buffer.from(await r.arrayBuffer()));
+  }
+  const fallbackBuf = Buffer.concat(mp3Buffers);
+  if (fallbackBuf.length < 100) {
+    throw new Error('Não foi possível sintetizar a voz em português agora.');
+  }
+  return { buffer: fallbackBuf, mimeType: 'audio/mpeg', voice: 'google-pt-br', provider: 'google-tts' };
+}
+
+app.post('/api/tts-preview', verifyIdTokenMiddleware, referenceSearchRateLimiter, async (req, res) => {
+  const { text = '', voice = 'pt-BR-AntonioNeural' } = req.body || {};
+  try {
+    const audio = await synthesizePortugueseSpeech(text, voice);
+    const audioDataUrl = `data:${audio.mimeType};base64,${audio.buffer.toString('base64')}`;
+    return res.json({
+      ok: true,
+      audioDataUrl,
+      voice: audio.voice,
+      provider: audio.provider,
+    });
+  } catch (err) {
+    return res.status(400).json({
+      ok: false,
+      error: err?.message || 'Não foi possível gerar a prévia de voz.',
+    });
+  }
 });
 
 app.get('/api/search-scene-references', referenceSearchRateLimiter, async (req, res) => {
@@ -758,6 +828,8 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
     aspectRatio = '16:9',
     durationSec = 5,
     hfToken = '',
+    voice = 'pt-BR-AntonioNeural',
+    emotion = 'Happiness',
   } = req.body || {};
 
   if (!prompt || typeof prompt !== 'string' || prompt.trim().length < 3) {
@@ -839,6 +911,139 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
   const cleanToken = userHfToken || storedHfCfg?.hfToken || '';
   const clientOpts = cleanToken ? { token: cleanToken } : undefined;
   const firstImageBlob = dataUrlToBlob(imageDataUrl);
+
+  if (engine === 'talking-photo') {
+    let speech;
+    try {
+      speech = await synthesizePortugueseSpeech(cleanPrompt, voice);
+    } catch (ttsErr) {
+      return res.status(200).json({
+        ok: false,
+        code: 'TTS_ERROR',
+        message: ttsErr?.message || 'Não foi possível gerar a voz em português.',
+      });
+    }
+
+    const audioBlob = new Blob([speech.buffer], { type: speech.mimeType });
+    const audioDataUrl = `data:${speech.mimeType};base64,${speech.buffer.toString('base64')}`;
+    const allowedEmotions = new Set([
+      'Happiness',
+      'Neutral',
+      'Surprise',
+      'Sadness',
+      'Anger',
+      'None',
+    ]);
+    const safeEmotion = allowedEmotions.has(emotion) ? emotion : 'Happiness';
+
+    const tryMoDA = async () => {
+      const client = await Client.connect('multimodalart/MoDA-fast-talking-head', clientOpts);
+      const result = await client.predict('/generate_motion', {
+        source_image_path: handle_file(firstImageBlob),
+        driving_audio_path: handle_file(audioBlob),
+        emotion_name: safeEmotion,
+        cfg_scale: 1.2,
+      });
+      const videoUrl = extractVideoUrlFromGradio(result?.data);
+      if (!videoUrl) throw new Error('MoDA não retornou vídeo.');
+      let videoDataUrl = videoUrl;
+      try {
+        videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
+      } catch {
+        videoDataUrl = videoUrl;
+      }
+      return { modelId: 'Foto Falante · MoDA Lip-Sync (PT-BR)', videoDataUrl };
+    };
+
+    const tryFantasyTalking = async () => {
+      const client = await Client.connect('acvlab/FantasyTalking', clientOpts);
+      const result = await client.predict('/generate_video', {
+        image_path: handle_file(firstImageBlob),
+        audio_path: handle_file(audioBlob),
+        prompt: 'A realistic person speaking naturally to the camera with subtle head movement and natural facial expressions.',
+        prompt_cfg_scale: 5,
+        audio_cfg_scale: 5,
+        audio_weight: 1,
+        image_size: 512,
+        max_num_frames: 81,
+        inference_steps: 20,
+        seed: Math.floor(Math.random() * 100000),
+      });
+      const videoUrl = extractVideoUrlFromGradio(result?.data);
+      if (!videoUrl) throw new Error('FantasyTalking não retornou vídeo.');
+      let videoDataUrl = videoUrl;
+      try {
+        videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
+      } catch {
+        videoDataUrl = videoUrl;
+      }
+      return { modelId: 'Foto Falante · FantasyTalking (PT-BR)', videoDataUrl };
+    };
+
+    const tryEchoMimic = async () => {
+      const client = await Client.connect('fffiloni/EchoMimic', clientOpts);
+      const result = await client.predict('/generate_video', {
+        uploaded_img: handle_file(firstImageBlob),
+        uploaded_audio: handle_file(audioBlob),
+        width: 512,
+        height: 512,
+        length: 1200,
+        seed: Math.floor(Math.random() * 100000),
+        facemask_dilation_ratio: 0.1,
+        facecrop_dilation_ratio: 0.5,
+        context_frames: 12,
+        context_overlap: 3,
+        cfg: 2.5,
+        steps: 20,
+        sample_rate: 16000,
+        fps: 24,
+        device: 'cuda',
+      });
+      const videoUrl = extractVideoUrlFromGradio(result?.data);
+      if (!videoUrl) throw new Error('EchoMimic não retornou vídeo.');
+      let videoDataUrl = videoUrl;
+      try {
+        videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
+      } catch {
+        videoDataUrl = videoUrl;
+      }
+      return { modelId: 'Foto Falante · EchoMimic (PT-BR)', videoDataUrl };
+    };
+
+    let lastLipSyncErr = null;
+    for (const attempt of [tryMoDA, tryFantasyTalking, tryEchoMimic]) {
+      try {
+        const out = await attempt();
+        return res.json({
+          ok: true,
+          modelId: out.modelId,
+          videoDataUrl: out.videoDataUrl,
+          audioDataUrl,
+        });
+      } catch (err) {
+        lastLipSyncErr = err;
+        const formatted = formatZeroGpuError(err, 'Foto Falante (Lip-Sync)');
+        if (formatted.code === 'ZEROGPU_QUOTA' || formatted.code === 'INVALID_TOKEN') {
+          return res.status(200).json({
+            ok: false,
+            modelId: 'Foto Falante (Lip-Sync)',
+            audioDataUrl,
+            ...formatted,
+          });
+        }
+        console.error('Talking-photo attempt failed, trying next Space:', err?.message || err);
+      }
+    }
+
+    const finalFormatted = formatZeroGpuError(lastLipSyncErr, 'Foto Falante (Lip-Sync)');
+    return res.status(200).json({
+      ok: false,
+      modelId: 'Foto Falante (Lip-Sync)',
+      audioDataUrl,
+      ...finalFormatted,
+    });
+  }
+
   const enhancedPromptEn = await enhancePromptForRealism(cleanPrompt);
 
   if (engine === 'hf-ltx-video') {

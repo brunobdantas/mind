@@ -739,3 +739,137 @@ export async function stitchVideoClips(
   };
 }
 
+export async function muxVideoWithAudio(
+  videoSrc: string,
+  audioSrc: string,
+  onProgress?: (percent: number) => void
+): Promise<RenderedVideoResult> {
+  if (typeof MediaRecorder === 'undefined') {
+    throw new Error('Seu navegador não suporta mixagem de áudio e vídeo (MediaRecorder).');
+  }
+
+  const video = await loadVideoElement(videoSrc);
+  const audio = await new Promise<HTMLAudioElement>((resolve, reject) => {
+    const el = new Audio();
+    el.crossOrigin = 'anonymous';
+    el.preload = 'auto';
+    el.src = audioSrc;
+    el.onloadedmetadata = () => resolve(el);
+    el.onerror = () => reject(new Error('Falha ao carregar áudio de narração.'));
+  });
+
+  const width = video.videoWidth || 896;
+  const height = video.videoHeight || 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Não foi possível inicializar o canvas para mixar o áudio.');
+  }
+
+  const AudioCtxCtor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtxCtor) {
+    throw new Error('Seu navegador não suporta Web Audio API para mixar narração.');
+  }
+
+  const audioCtx = new AudioCtxCtor();
+  if (audioCtx.state === 'suspended') {
+    await audioCtx.resume();
+  }
+  const audioDest = audioCtx.createMediaStreamDestination();
+  const audioSource = audioCtx.createMediaElementSource(audio);
+  audioSource.connect(audioDest);
+
+  const canvasStream = canvas.captureStream(30);
+  const combinedStream = new MediaStream([
+    ...canvasStream.getVideoTracks(),
+    ...audioDest.stream.getAudioTracks(),
+  ]);
+
+  const { mimeType, extension } = pickSupportedMimeType();
+  const recorder = mimeType
+    ? new MediaRecorder(combinedStream, { mimeType, videoBitsPerSecond: 5_000_000 })
+    : new MediaRecorder(combinedStream);
+
+  const chunks: BlobPart[] = [];
+  recorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+  };
+
+  const stopPromise = new Promise<Blob>((resolve, reject) => {
+    recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+    recorder.onerror = () => reject(new Error('Erro ao codificar o vídeo com narração.'));
+  });
+
+  const videoDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 5;
+  const audioDur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 4;
+  const targetDuration = Math.min(25, Math.max(videoDur, audioDur));
+
+  video.muted = true;
+  video.loop = audioDur > videoDur + 0.2;
+  video.currentTime = 0;
+  audio.currentTime = 0;
+
+  recorder.start(200);
+
+  await new Promise<void>((resolve, reject) => {
+    let rafId = 0;
+    let finished = false;
+    const startMs = performance.now();
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      cancelAnimationFrame(rafId);
+      video.pause();
+      audio.pause();
+      try {
+        audioSource.disconnect();
+      } catch {
+        // ignore
+      }
+      resolve();
+    };
+
+    const drawLoop = () => {
+      if (finished) return;
+      ctx.drawImage(video, 0, 0, width, height);
+      const elapsedSec = (performance.now() - startMs) / 1000;
+      onProgress?.(Math.min(99, Math.round((elapsedSec / targetDuration) * 100)));
+      if (elapsedSec >= targetDuration || (!video.loop && video.ended && audio.ended)) {
+        finish();
+        return;
+      }
+      rafId = requestAnimationFrame(drawLoop);
+    };
+
+    Promise.all([video.play(), audio.play()])
+      .then(() => {
+        rafId = requestAnimationFrame(drawLoop);
+      })
+      .catch(() => {
+        finish();
+        reject(new Error('O navegador bloqueou a reprodução durante a mixagem do áudio.'));
+      });
+  });
+
+  recorder.stop();
+  const blob = await stopPromise;
+  audioCtx.close().catch(() => {});
+  video.removeAttribute('src');
+  video.load();
+  audio.removeAttribute('src');
+  onProgress?.(100);
+
+  return {
+    blob,
+    url: URL.createObjectURL(blob),
+    mimeType: mimeType || 'video/webm',
+    extension,
+  };
+}
+
+
