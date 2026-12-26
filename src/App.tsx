@@ -155,7 +155,7 @@ export default function App() {
   const [lastDirection, setLastDirection] = useState<PromptDirection | null>(null);
   const [enhancedPromptUsed, setEnhancedPromptUsed] = useState<string | null>(null);
   const [generatedClips, setGeneratedClips] = useState<string[]>([]);
-  const [directorMode, setDirectorMode] = useState<boolean>(true);
+  const [directorMode, setDirectorMode] = useState<boolean>(false);
   const [composedSceneUrl, setComposedSceneUrl] = useState<string | null>(null);
   const [isComposingScene, setIsComposingScene] = useState<boolean>(false);
 
@@ -750,7 +750,7 @@ export default function App() {
               : `Gerando vídeo de 5s no ${modelLabel}... (30 a 60 segundos)`
           );
           if (engine !== 'colab-gpu') {
-            setEtaSeconds((clipCount - i) * 45);
+            setEtaSeconds((clipCount - i) * 38);
           }
 
           const ticker = window.setInterval(() => {

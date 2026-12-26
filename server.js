@@ -899,15 +899,41 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
     }
   }
 
-  // Wan 2.2 14B (primary: r3gm/wan2-2-fp8da-aoti-preview with optional last_image; backup: prithivMLmods/Wan2.2-Fast)
+  // Wan 2.2 14B:
+  // - Single start image: primary is official fast Space zerogpu-aoti/Wan2-2-FP8DA-AOTI-faster
+  // - Two images (start -> end): uses r3gm/wan2-2-fp8da-aoti-preview first, with fallback to zerogpu-aoti & Wan2.2-Fast
   const safeWanDuration = Math.max(2, Math.min(5, Number(durationSec) || 3.5));
+  const hasLastImage =
+    typeof lastImageDataUrl === 'string' && lastImageDataUrl.startsWith('data:image/');
 
-  try {
+  const tryOfficialWanSpace = async () => {
+    const client = await Client.connect('zerogpu-aoti/Wan2-2-FP8DA-AOTI-faster', clientOpts);
+    const result = await client.predict('/generate_video', {
+      input_image: handle_file(firstImageBlob),
+      prompt: enhancedPromptEn,
+      steps: 6,
+      negative_prompt:
+        'blurry, static, low quality, distorted face, extra limbs, watermark, text overlay, artifacts, overexposed, plastic skin, cartoon',
+      duration_seconds: safeWanDuration,
+      guidance_scale: 1,
+      guidance_scale_2: 1,
+      seed: Math.floor(Math.random() * 1000000),
+      randomize_seed: true,
+    });
+    const videoUrl = extractVideoUrlFromGradio(result?.data);
+    if (!videoUrl) throw new Error('Wan 2.2 oficial não retornou vídeo.');
+    let videoDataUrl = videoUrl;
+    try {
+      videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
+    } catch {
+      videoDataUrl = videoUrl;
+    }
+    return { modelId: 'Wan 2.2 14B (ZeroGPU)', videoDataUrl };
+  };
+
+  const tryR3gmWanSpace = async () => {
     const client = await Client.connect('r3gm/wan2-2-fp8da-aoti-preview', clientOpts);
-    const hasLastImage =
-      typeof lastImageDataUrl === 'string' && lastImageDataUrl.startsWith('data:image/');
-
-    const params = {
+    const result = await client.predict('/generate_video', {
       input_image: handle_file(firstImageBlob),
       last_image: hasLastImage ? handle_file(dataUrlToBlob(lastImageDataUrl)) : null,
       prompt: enhancedPromptEn,
@@ -926,87 +952,76 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
       video_component: true,
       safe_mode: true,
       enable_safety_checker: true,
-    };
-
-    const result = await client.predict('/generate_video', params);
+    });
     const videoUrl = extractVideoUrlFromGradio(result?.data);
-    if (!videoUrl) {
-      throw new Error('Wan 2.2 preview não retornou vídeo.');
-    }
-
+    if (!videoUrl) throw new Error('Wan 2.2 preview não retornou vídeo.');
     let videoDataUrl = videoUrl;
     try {
       videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
     } catch {
       videoDataUrl = videoUrl;
     }
+    return { modelId: 'Wan 2.2 14B Preview (ZeroGPU)', videoDataUrl };
+  };
 
-    return res.json({
-      ok: true,
-      modelId: 'Wan 2.2 14B (ZeroGPU)',
-      videoDataUrl,
-      enhancedPrompt: enhancedPromptEn,
+  const tryFastWanBackup = async () => {
+    const backupClient = await Client.connect('prithivMLmods/Wan2.2-Fast', clientOpts);
+    const backupRes = await backupClient.predict('/generate_video', {
+      image_b64: imageDataUrl,
+      prompt: enhancedPromptEn,
+      steps: 4,
+      negative_prompt: 'blurry, static, low quality, distorted, watermark, plastic skin',
+      duration_seconds: safeWanDuration,
+      guidance_scale: 1,
+      guidance_scale_2: 1,
+      seed: Math.floor(Math.random() * 1000000),
+      randomize_seed: true,
     });
-  } catch (primaryErr) {
-    const primaryFormatted = formatZeroGpuError(primaryErr, 'Wan 2.2 14B');
-    // If quota/token error, don't waste time on backup Space — report immediately
-    if (
-      primaryFormatted.code === 'ZEROGPU_QUOTA' ||
-      primaryFormatted.code === 'INVALID_TOKEN'
-    ) {
-      return res.status(200).json({
-        ok: false,
-        modelId: 'Wan 2.2 14B',
-        ...primaryFormatted,
-      });
-    }
-
-    // Try fast 4-step Wan 2.2 backup Space
+    const backupUrl = extractVideoUrlFromGradio(backupRes?.data);
+    if (!backupUrl) throw new Error('Wan 2.2 Fast não retornou vídeo.');
+    let videoDataUrl = backupUrl;
     try {
-      const backupClient = await Client.connect('prithivMLmods/Wan2.2-Fast', clientOpts);
-      const backupRes = await backupClient.predict('/generate_video', {
-        image_b64: imageDataUrl,
-        prompt: enhancedPromptEn,
-        steps: 4,
-        negative_prompt: 'blurry, static, low quality, distorted, watermark, plastic skin',
-        duration_seconds: safeWanDuration,
-        guidance_scale: 1,
-        guidance_scale_2: 1,
-        seed: Math.floor(Math.random() * 1000000),
-        randomize_seed: true,
-      });
+      videoDataUrl = await fetchVideoAsDataUrl(backupUrl, cleanToken);
+    } catch {
+      videoDataUrl = backupUrl;
+    }
+    return { modelId: 'Wan 2.2 14B Fast (ZeroGPU)', videoDataUrl };
+  };
 
-      const backupUrl = extractVideoUrlFromGradio(backupRes?.data);
-      if (backupUrl) {
-        let videoDataUrl = backupUrl;
-        try {
-          videoDataUrl = await fetchVideoAsDataUrl(backupUrl, cleanToken);
-        } catch {
-          videoDataUrl = backupUrl;
-        }
-        return res.json({
-          ok: true,
-          modelId: 'Wan 2.2 14B Fast (ZeroGPU)',
-          videoDataUrl,
-          enhancedPrompt: enhancedPromptEn,
+  const wanAttempts = hasLastImage
+    ? [tryR3gmWanSpace, tryOfficialWanSpace, tryFastWanBackup]
+    : [tryOfficialWanSpace, tryR3gmWanSpace, tryFastWanBackup];
+
+  let lastWanErr = null;
+  for (const attempt of wanAttempts) {
+    try {
+      const out = await attempt();
+      return res.json({
+        ok: true,
+        modelId: out.modelId,
+        videoDataUrl: out.videoDataUrl,
+        enhancedPrompt: enhancedPromptEn,
+      });
+    } catch (err) {
+      lastWanErr = err;
+      const formatted = formatZeroGpuError(err, 'Wan 2.2 14B');
+      if (formatted.code === 'ZEROGPU_QUOTA' || formatted.code === 'INVALID_TOKEN') {
+        return res.status(200).json({
+          ok: false,
+          modelId: 'Wan 2.2 14B',
+          ...formatted,
         });
       }
-    } catch (backupErr) {
-      console.error('Wan 2.2 backup error:', backupErr?.message || backupErr);
-      const backupFormatted = formatZeroGpuError(backupErr, 'Wan 2.2 14B Fast');
-      return res.status(200).json({
-        ok: false,
-        modelId: 'Wan 2.2 14B',
-        ...backupFormatted,
-      });
+      console.error('Wan 2.2 attempt failed, trying next Space:', err?.message || err);
     }
-
-    return res.status(200).json({
-      ok: false,
-      modelId: 'Wan 2.2 14B',
-      ...primaryFormatted,
-    });
   }
+
+  const finalFormatted = formatZeroGpuError(lastWanErr, 'Wan 2.2 14B');
+  return res.status(200).json({
+    ok: false,
+    modelId: 'Wan 2.2 14B',
+    ...finalFormatted,
+  });
 });
 
 app.get('/api/gpu-jobs/:jobId', verifyIdTokenMiddleware, async (req, res) => {
