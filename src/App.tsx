@@ -112,7 +112,7 @@ export default function App() {
   const [photos, setPhotos] = useState<UploadedPhoto[]>([]);
   const [title, setTitle] = useState('');
   const [prompt, setPrompt] = useState('');
-  const [engine, setEngine] = useState<VideoEngine>('colab-gpu');
+  const [engine, setEngine] = useState<VideoEngine>('hf-wan-22');
   const [hfToken, setHfToken] = useState(() => {
     try {
       return sessionStorage.getItem('mind_hf_token') || '';
@@ -120,6 +120,10 @@ export default function App() {
       return '';
     }
   });
+  const [adminHfToken, setAdminHfToken] = useState('');
+  const [isSavingAdminHf, setIsSavingAdminHf] = useState(false);
+  const [adminHfStatus, setAdminHfStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showOwnHfToken, setShowOwnHfToken] = useState(false);
   const [colabUrl, setColabUrl] = useState('');
   const [colabSecret, setColabSecret] = useState('');
   const [hasWorkerSecret, setHasWorkerSecret] = useState(false);
@@ -130,11 +134,13 @@ export default function App() {
   const [serverGpuStatus, setServerGpuStatus] = useState<{
     configured: boolean;
     gpuLabel: string;
-  }>({ configured: false, gpuLabel: '' });
+    hfConfigured: boolean;
+    hfAccount: string;
+  }>({ configured: false, gpuLabel: '', hfConfigured: false, hfAccount: '' });
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>('16:9');
   const [motionStyle, setMotionStyle] = useState<MotionStyle>('cinematic');
   const [colorGrade, setColorGrade] = useState<ColorGrade>('auto');
-  const [durationSec, setDurationSec] = useState<number>(10);
+  const [durationSec, setDurationSec] = useState<number>(5);
   const [showCaption, setShowCaption] = useState<boolean>(false);
 
   // Generation state
@@ -210,7 +216,12 @@ export default function App() {
       .then((r) => r.json())
       .then((d) => {
         if (d?.ok) {
-          setServerGpuStatus({ configured: Boolean(d.configured), gpuLabel: d.gpuLabel || '' });
+          setServerGpuStatus({
+            configured: Boolean(d.configured),
+            gpuLabel: d.gpuLabel || '',
+            hfConfigured: Boolean(d.hfConfigured),
+            hfAccount: d.hfAccount || '',
+          });
         }
       })
       .catch(() => {});
@@ -523,6 +534,8 @@ export default function App() {
     setShowAdminModal(true);
     setColabStatus(null);
     setColabSecret('');
+    setAdminHfStatus(null);
+    setAdminHfToken('');
     if (!auth.currentUser) return;
     try {
       const idToken = await auth.currentUser.getIdToken();
@@ -533,15 +546,70 @@ export default function App() {
       if (data.ok) {
         setColabUrl(data.colabUrl || '');
         setHasWorkerSecret(Boolean(data.hasWorkerSecret));
+        setServerGpuStatus((prev) => ({
+          ...prev,
+          configured: Boolean(data.colabUrl),
+          gpuLabel: data.gpuLabel || '',
+          hfConfigured: Boolean(data.hasHfToken),
+          hfAccount: data.hfAccount || '',
+        }));
+        if (data.hasHfToken) {
+          setAdminHfStatus({
+            ok: true,
+            text: `Token Hugging Face ativo no servidor (${data.hfAccount || 'conta conectada'})`,
+          });
+        }
         if (data.colabUrl) {
           setColabStatus({
             ok: true,
-            text: `GPU ativa no servidor: ${data.gpuLabel || 'Conectada'}${data.hasWorkerSecret ? ' · Chave protegida' : ''}`,
+            text: `GPU Colab ativa: ${data.gpuLabel || 'Conectada'}${data.hasWorkerSecret ? ' · Chave protegida' : ''}`,
           });
         }
       }
     } catch {
       // ignore initial load error
+    }
+  };
+
+  const handleSaveAdminHfToken = async (nextToken: string) => {
+    if (!auth.currentUser) return;
+    setIsSavingAdminHf(true);
+    setAdminHfStatus(null);
+    try {
+      const idToken = await auth.currentUser.getIdToken();
+      const resp = await fetch('/api/admin/hf-token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ hfToken: nextToken.trim() }),
+      });
+      const data = await resp.json();
+      if (data.ok) {
+        setAdminHfToken('');
+        const active = Boolean(data.hasHfToken);
+        setServerGpuStatus((prev) => ({
+          ...prev,
+          hfConfigured: active,
+          hfAccount: data.hfAccount || '',
+        }));
+        setAdminHfStatus({
+          ok: true,
+          text: active
+            ? `Token validado e ativado para todos! Conta HF: ${data.hfAccount || 'conectada'}`
+            : 'Token Hugging Face removido do servidor.',
+        });
+      } else {
+        setAdminHfStatus({
+          ok: false,
+          text: data.error || 'Não foi possível validar o token do Hugging Face.',
+        });
+      }
+    } catch {
+      setAdminHfStatus({ ok: false, text: 'Erro de rede ao salvar o token do Hugging Face.' });
+    } finally {
+      setIsSavingAdminHf(false);
     }
   };
 
@@ -569,7 +637,11 @@ export default function App() {
         setColabSecret('');
         setHasWorkerSecret(Boolean(data.hasWorkerSecret));
         const active = Boolean(data.colabUrl);
-        setServerGpuStatus({ configured: active, gpuLabel: data.gpuLabel || '' });
+        setServerGpuStatus((prev) => ({
+          ...prev,
+          configured: active,
+          gpuLabel: data.gpuLabel || '',
+        }));
         setColabStatus({
           ok: true,
           text: active
@@ -675,8 +747,11 @@ export default function App() {
           setStatusMessage(
             clipCount > 1
               ? `Gerando clipe ${i + 1} de ${clipCount} (${(i + 1) * 5}s) no ${modelLabel}...`
-              : `Gerando vídeo de 5s no ${modelLabel}... (20 a 60 segundos)`
+              : `Gerando vídeo de 5s no ${modelLabel}... (30 a 60 segundos)`
           );
+          if (engine !== 'colab-gpu') {
+            setEtaSeconds((clipCount - i) * 45);
+          }
 
           const ticker = window.setInterval(() => {
             setProgress((prev) => (prev < clipEndPct ? prev + 2 : prev));
@@ -1082,7 +1157,9 @@ export default function App() {
                   >
                     <span
                       className={`w-2 h-2 rounded-full ${
-                        serverGpuStatus.configured ? 'bg-emerald-400' : 'bg-amber-400'
+                        serverGpuStatus.hfConfigured || serverGpuStatus.configured
+                          ? 'bg-emerald-400'
+                          : 'bg-amber-400'
                       }`}
                     />
                     <Settings className="w-3.5 h-3.5" />
@@ -1130,7 +1207,7 @@ export default function App() {
       {/* Admin-only GPU Backend Modal */}
       {showAdminModal && isAdmin && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-2xl bg-[#11131c] border border-white/15 p-6 space-y-4 shadow-2xl">
+          <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl bg-[#11131c] border border-white/15 p-5 sm:p-6 space-y-5 shadow-2xl">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Settings className="w-5 h-5 text-emerald-400" />
@@ -1147,105 +1224,192 @@ export default function App() {
               </button>
             </div>
 
-            <p className="text-xs text-slate-300 leading-relaxed">
-              Esta configuração fica salva de forma privada no servidor — nenhum usuário vê o
-              Colab nem a URL. Basta ligar o notebook quando quiser deixar o <strong>Mind IA</strong>{' '}
-              ativo para todos.
-            </p>
-
-            <div className="flex flex-wrap gap-2">
-              <a
-                href="/api/colab-notebook"
-                download="mind-colab-gpu.ipynb"
-                className="px-3.5 py-2 rounded-xl bg-emerald-500 text-slate-950 font-semibold text-xs hover:bg-emerald-400 inline-flex items-center gap-1.5 transition"
-              >
-                <Download className="w-3.5 h-3.5" />
-                1. Baixar Notebook (.ipynb)
-              </a>
-              <a
-                href="https://colab.research.google.com/"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition"
-              >
-                2. Abrir Google Colab
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-slate-300">
-                3. Cole a URL gerada na Célula 3 do Colab:
-              </label>
-              <input
-                type="url"
-                value={colabUrl}
-                onChange={(e) => {
-                  setColabUrl(e.target.value);
-                  setColabStatus(null);
-                }}
-                placeholder="https://xxxx-xxxx.trycloudflare.com"
-                className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
-              />
-            </div>
-
-            <div className="space-y-1.5">
+            {/* Section 1: Hugging Face ZeroGPU (100% Mobile, No Colab) */}
+            <div className="rounded-xl bg-amber-500/5 border border-amber-400/25 p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-medium text-slate-300">
-                  4. Chave Secreta do Worker (exibida na Célula 3):
-                </label>
-                {hasWorkerSecret && !colabSecret && (
-                  <span className="text-[11px] text-emerald-300 font-medium">
-                    Já salva no servidor
+                <div>
+                  <h3 className="text-sm font-bold text-amber-200">
+                    1. Hugging Face ZeroGPU (Recomendado · 100% Celular)
+                  </h3>
+                  <p className="text-[11px] text-slate-300 mt-0.5 leading-relaxed">
+                    Salve seu token gratuito (tipo <strong>Read</strong>) no servidor para liberar{' '}
+                    <strong>Wan 2.2 14B</strong> e <strong>LTX-2.5</strong> direto do celular, sem
+                    precisar abrir o Colab.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <a
+                  href="https://huggingface.co/settings/tokens/new?tokenType=read"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-xs font-semibold text-amber-200 inline-flex items-center gap-1.5 transition"
+                >
+                  Gerar token grátis (Read)
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+                {serverGpuStatus.hfConfigured && (
+                  <span className="text-[11px] font-semibold text-emerald-300">
+                    ● Ativo ({serverGpuStatus.hfAccount || 'HF'})
                   </span>
                 )}
               </div>
+
               <input
                 type="password"
-                value={colabSecret}
+                value={adminHfToken}
                 onChange={(e) => {
-                  setColabSecret(e.target.value);
-                  setColabStatus(null);
+                  setAdminHfToken(e.target.value);
+                  setAdminHfStatus(null);
                 }}
                 placeholder={
-                  hasWorkerSecret
-                    ? 'Deixe em branco para manter a chave atual ou cole uma nova'
-                    : 'Cole a chave secreta gerada na Célula 3 (opcional para notebook antigo)'
+                  serverGpuStatus.hfConfigured
+                    ? 'Cole um novo token (hf_...) para substituir o atual'
+                    : 'Cole seu token gratuito do Hugging Face (hf_...)'
                 }
-                className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
+                className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400/60"
               />
+
+              {adminHfStatus && (
+                <p
+                  className={`text-xs font-medium rounded-xl px-3 py-2 border ${
+                    adminHfStatus.ok
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {adminHfStatus.text}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={isSavingAdminHf || !serverGpuStatus.hfConfigured}
+                  onClick={() => handleSaveAdminHfToken('')}
+                  className="px-3 py-2 rounded-xl bg-white/5 hover:bg-rose-500/20 disabled:opacity-40 text-xs font-semibold text-slate-300 hover:text-rose-200 transition cursor-pointer"
+                >
+                  Remover Token
+                </button>
+                <button
+                  type="button"
+                  disabled={isSavingAdminHf || !adminHfToken.trim()}
+                  onClick={() => handleSaveAdminHfToken(adminHfToken)}
+                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isSavingAdminHf && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Validar e Salvar Token HF
+                </button>
+              </div>
             </div>
 
-            {colabStatus && (
-              <p
-                className={`text-xs font-medium rounded-xl px-3 py-2 border ${
-                  colabStatus.ok
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                    : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-                }`}
-              >
-                {colabStatus.text}
-              </p>
-            )}
+            {/* Section 2: Google Colab GPU (Optional / Desktop) */}
+            <div className="rounded-xl bg-white/[0.03] border border-white/10 p-4 space-y-3">
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  2. GPU Google Colab (Opcional · Computador)
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                  Opcional para quando estiver no computador e quiser usar sua GPU L4/A100 do Colab
+                  sem limite diário do ZeroGPU.
+                </p>
+              </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-              <button
-                type="button"
-                disabled={isSavingAdminGpu}
-                onClick={() => handleSaveAdminGpu('')}
-                className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-rose-500/20 text-xs font-semibold text-slate-300 hover:text-rose-200 transition cursor-pointer"
-              >
-                Desativar GPU
-              </button>
-              <button
-                type="button"
-                disabled={isSavingAdminGpu || !colabUrl.trim()}
-                onClick={() => handleSaveAdminGpu(colabUrl)}
-                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs transition flex items-center gap-1.5 cursor-pointer"
-              >
-                {isSavingAdminGpu && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                Testar e Ativar para Todos
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <a
+                  href="/api/colab-notebook"
+                  download="mind-colab-gpu.ipynb"
+                  className="px-3 py-1.5 rounded-lg bg-emerald-500/20 text-emerald-200 border border-emerald-400/30 font-semibold text-xs hover:bg-emerald-500/30 inline-flex items-center gap-1.5 transition"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Baixar Notebook (.ipynb)
+                </a>
+                <a
+                  href="https://colab.research.google.com/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition"
+                >
+                  Abrir Google Colab
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-slate-300">
+                  URL gerada na Célula 3 do Colab:
+                </label>
+                <input
+                  type="url"
+                  value={colabUrl}
+                  onChange={(e) => {
+                    setColabUrl(e.target.value);
+                    setColabStatus(null);
+                  }}
+                  placeholder="https://xxxx-xxxx.trycloudflare.com"
+                  className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-slate-300">
+                    Chave Secreta do Worker (Célula 3):
+                  </label>
+                  {hasWorkerSecret && !colabSecret && (
+                    <span className="text-[11px] text-emerald-300 font-medium">
+                      Já salva no servidor
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  value={colabSecret}
+                  onChange={(e) => {
+                    setColabSecret(e.target.value);
+                    setColabStatus(null);
+                  }}
+                  placeholder={
+                    hasWorkerSecret
+                      ? 'Deixe em branco para manter a chave atual ou cole uma nova'
+                      : 'Cole a chave secreta gerada na Célula 3'
+                  }
+                  className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/60"
+                />
+              </div>
+
+              {colabStatus && (
+                <p
+                  className={`text-xs font-medium rounded-xl px-3 py-2 border ${
+                    colabStatus.ok
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {colabStatus.text}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isSavingAdminGpu}
+                  onClick={() => handleSaveAdminGpu('')}
+                  className="px-3 py-2 rounded-xl bg-white/5 hover:bg-rose-500/20 text-xs font-semibold text-slate-300 hover:text-rose-200 transition cursor-pointer"
+                >
+                  Desativar Colab
+                </button>
+                <button
+                  type="button"
+                  disabled={isSavingAdminGpu || !colabUrl.trim()}
+                  onClick={() => handleSaveAdminGpu(colabUrl)}
+                  className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isSavingAdminGpu && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  Testar e Ativar Colab
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1524,30 +1688,68 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        setEngine('colab-gpu');
-                        const snapped = [5, 10, 15, 20].includes(durationSec) ? durationSec : 10;
+                        setEngine('hf-wan-22');
+                        const snapped = [5, 10, 15, 20].includes(durationSec) ? durationSec : 5;
                         setDurationSec(snapped);
                       }}
                       className={`text-left p-3 rounded-xl border transition cursor-pointer ${
-                        engine === 'colab-gpu'
+                        engine === 'hf-wan-22'
                           ? 'bg-amber-500/10 border-amber-400/60 text-white'
                           : 'bg-[#090a0f] border-white/10 text-slate-300 hover:border-white/25'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold">Mind IA (Recomendado)</span>
+                        <span className="text-sm font-semibold">
+                          Wan 2.2 14B · Realismo (Recomendado)
+                        </span>
                         <span
                           className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
-                            serverGpuStatus.configured
+                            serverGpuStatus.hfConfigured || hfToken.trim()
                               ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
-                              : 'bg-white/10 text-slate-400'
+                              : 'bg-amber-500/15 text-amber-300 border border-amber-400/30'
                           }`}
                         >
-                          {serverGpuStatus.configured ? 'Online' : 'Offline'}
+                          {serverGpuStatus.hfConfigured || hfToken.trim()
+                            ? 'Online'
+                            : 'ZeroGPU'}
                         </span>
                       </div>
                       <div className="text-xs text-slate-400 mt-0.5">
-                        Geração de vídeo real por IA a partir das suas fotos e prompt (5s a 20s)
+                        100% nuvem (funciona no celular sem Colab) · Máximo realismo + Foto Inicial → Final
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEngine('hf-ltx-video');
+                        const snapped = [5, 10, 15, 20].includes(durationSec) ? durationSec : 5;
+                        setDurationSec(snapped);
+                      }}
+                      className={`text-left p-3 rounded-xl border transition cursor-pointer ${
+                        engine === 'hf-ltx-video'
+                          ? 'bg-amber-500/10 border-amber-400/60 text-white'
+                          : 'bg-[#090a0f] border-white/10 text-slate-300 hover:border-white/25'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold">
+                          Lightricks LTX-2.5 · IA + Áudio
+                        </span>
+                        <span
+                          className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                            serverGpuStatus.hfConfigured || hfToken.trim()
+                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                              : 'bg-amber-500/15 text-amber-300 border border-amber-400/30'
+                          }`}
+                        >
+                          {serverGpuStatus.hfConfigured || hfToken.trim()
+                            ? 'Online'
+                            : 'ZeroGPU'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-400 mt-0.5">
+                        100% nuvem (sem Colab) · Gera vídeo realista com áudio sincronizado
                       </div>
                     </button>
 
@@ -1567,92 +1769,122 @@ export default function App() {
                     </button>
                   </div>
 
+                  {(engine === 'hf-ltx-video' || engine === 'hf-wan-22') && (
+                    <div className="pt-1">
+                      {serverGpuStatus.hfConfigured && !showOwnHfToken && !hfToken.trim() ? (
+                        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-200">
+                          <span>GPU gratuita do servidor conectada — pronto para gerar!</span>
+                          <button
+                            type="button"
+                            onClick={() => setShowOwnHfToken(true)}
+                            className="text-amber-300 hover:text-amber-200 underline shrink-0 cursor-pointer"
+                          >
+                            Usar token próprio
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="mt-1 p-3 rounded-xl bg-amber-500/5 border border-amber-400/25 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-xs font-semibold text-amber-200">
+                              Token Gratuito do Hugging Face (R$ 0, sem cartão)
+                            </label>
+                            <a
+                              href="https://huggingface.co/settings/tokens/new?tokenType=read"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[11px] text-amber-300 hover:text-amber-200 underline inline-flex items-center gap-1"
+                            >
+                              Gerar token grátis
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </div>
+                          <input
+                            type="password"
+                            value={hfToken}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setHfToken(val);
+                              try {
+                                if (val.trim()) {
+                                  sessionStorage.setItem('mind_hf_token', val.trim());
+                                } else {
+                                  sessionStorage.removeItem('mind_hf_token');
+                                }
+                              } catch {
+                                // ignore storage errors
+                              }
+                            }}
+                            placeholder="Cole seu token gratuito (hf_...) para usar sua cota pessoal (~3,5 min/dia)"
+                            className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400/60"
+                          />
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                            <span>Usado só nesta sessão (não salvo no banco).</span>
+                            {serverGpuStatus.hfConfigured && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setHfToken('');
+                                  setShowOwnHfToken(false);
+                                  try {
+                                    sessionStorage.removeItem('mind_hf_token');
+                                  } catch {
+                                    // ignore
+                                  }
+                                }}
+                                className="text-emerald-300 hover:text-emerald-200 underline cursor-pointer"
+                              >
+                                Voltar para GPU do servidor
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => setShowAdvancedEngines((prev) => !prev)}
                     className="text-[11px] text-slate-400 hover:text-amber-300 transition cursor-pointer pt-1"
                   >
                     {showAdvancedEngines
-                      ? '▾ Ocultar opções avançadas'
-                      : '▸ Opções avançadas (usar token próprio)'}
+                      ? '▾ Ocultar opção avançada (Colab GPU)'
+                      : '▸ Opção avançada: GPU Google Colab (computador)'}
                   </button>
 
                   {showAdvancedEngines && (
-                    <div className="space-y-2 pt-1">
-                      {[
-                        {
-                          id: 'hf-ltx-video' as VideoEngine,
-                          name: 'Lightricks LTX-2.5 (ZeroGPU · IA + Áudio)',
-                          desc: 'Usa seu token gratuito do Hugging Face (~3,5 min/dia)',
-                        },
-                        {
-                          id: 'hf-wan-22' as VideoEngine,
-                          name: 'Wan 2.2 14B (ZeroGPU · Foto Inicial → Final)',
-                          desc: 'Usa seu token gratuito do Hugging Face (~3,5 min/dia)',
-                        },
-                      ].map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => {
-                            setEngine(opt.id);
-                            const snapped = [5, 10, 15, 20].includes(durationSec)
-                              ? durationSec
-                              : 10;
-                            setDurationSec(snapped);
-                          }}
-                          className={`w-full text-left p-2.5 rounded-xl border transition cursor-pointer ${
-                            engine === opt.id
-                              ? 'bg-amber-500/10 border-amber-400/60 text-white'
-                              : 'bg-[#090a0f] border-white/10 text-slate-300 hover:border-white/25'
-                          }`}
-                        >
-                          <div className="text-xs font-semibold">{opt.name}</div>
-                          <div className="text-[11px] text-slate-400 mt-0.5">{opt.desc}</div>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {(engine === 'hf-ltx-video' || engine === 'hf-wan-22') && (
-                    <div className="mt-2 p-3 rounded-xl bg-amber-500/5 border border-amber-400/25 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="text-xs font-semibold text-amber-200">
-                          Token Gratuito do Hugging Face (R$ 0, sem cartão)
-                        </label>
-                        <a
-                          href="https://huggingface.co/settings/tokens/new?tokenType=read"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[11px] text-amber-300 hover:text-amber-200 underline inline-flex items-center gap-1"
-                        >
-                          Gerar token grátis
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
-                      </div>
-                      <input
-                        type="password"
-                        value={hfToken}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setHfToken(val);
-                          try {
-                            if (val.trim()) {
-                              sessionStorage.setItem('mind_hf_token', val.trim());
-                            } else {
-                              sessionStorage.removeItem('mind_hf_token');
-                            }
-                          } catch {
-                            // ignore storage errors
-                          }
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEngine('colab-gpu');
+                          const snapped = [5, 10, 15, 20].includes(durationSec) ? durationSec : 5;
+                          setDurationSec(snapped);
                         }}
-                        placeholder="Cole seu token gratuito (hf_...) para liberar ~3,5 min/dia de GPU"
-                        className="w-full rounded-xl bg-[#090a0f] border border-white/15 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400/60"
-                      />
-                      <p className="text-[11px] text-slate-400 leading-relaxed">
-                        Usado apenas na requisição da GPU gratuita (não é salvo no banco). Libera
-                        sua cota pessoal diária no ZeroGPU sem bloqueio de IP compartilhado.
-                      </p>
+                        className={`w-full text-left p-3 rounded-xl border transition cursor-pointer ${
+                          engine === 'colab-gpu'
+                            ? 'bg-amber-500/10 border-amber-400/60 text-white'
+                            : 'bg-[#090a0f] border-white/10 text-slate-300 hover:border-white/25'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold">
+                            Google Colab GPU (Wan 2.2 720p dedicado)
+                          </span>
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${
+                              serverGpuStatus.configured
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                                : 'bg-white/10 text-slate-400'
+                            }`}
+                          >
+                            {serverGpuStatus.configured ? 'Online' : 'Offline'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          Requer notebook Colab rodando no computador (sem limite diário ZeroGPU)
+                        </div>
+                      </button>
                     </div>
                   )}
                 </div>

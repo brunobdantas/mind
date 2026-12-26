@@ -353,7 +353,9 @@ app.post('/api/compose-scene', verifyIdTokenMiddleware, composeSceneRateLimiter,
     return res.status(400).json({ ok: false, error: 'Envie uma foto válida da pessoa.' });
   }
 
-  const cleanToken = typeof hfToken === 'string' ? hfToken.trim() : '';
+  const userToken = typeof hfToken === 'string' ? hfToken.trim() : '';
+  const storedCfg = userToken ? null : await getStoredGpuConfig();
+  const cleanToken = userToken || storedCfg?.hfToken || '';
   const clientOpts = cleanToken ? { token: cleanToken } : undefined;
   const imageBlob = dataUrlToBlob(imageDataUrl);
 
@@ -480,17 +482,35 @@ function verifyAdminMiddleware(req, res, next) {
 async function getStoredGpuConfig() {
   try {
     const snap = await adminDb.collection(GPU_CONFIG_COLLECTION).doc(GPU_CONFIG_DOC_ID).get();
-    if (!snap.exists) return { colabUrl: '', colabSecret: '', gpuLabel: '', updatedAt: '' };
+    if (!snap.exists) {
+      return {
+        colabUrl: '',
+        colabSecret: '',
+        gpuLabel: '',
+        hfToken: '',
+        hfAccount: '',
+        updatedAt: '',
+      };
+    }
     const data = snap.data() || {};
     return {
       colabUrl: typeof data.colabUrl === 'string' ? data.colabUrl : '',
       colabSecret: typeof data.colabSecret === 'string' ? data.colabSecret : '',
       gpuLabel: typeof data.gpuLabel === 'string' ? data.gpuLabel : '',
+      hfToken: typeof data.hfToken === 'string' ? data.hfToken : '',
+      hfAccount: typeof data.hfAccount === 'string' ? data.hfAccount : '',
       updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : '',
     };
   } catch (err) {
     console.error('Failed reading GPU config:', err?.message || err);
-    return { colabUrl: '', colabSecret: '', gpuLabel: '', updatedAt: '' };
+    return {
+      colabUrl: '',
+      colabSecret: '',
+      gpuLabel: '',
+      hfToken: '',
+      hfAccount: '',
+      updatedAt: '',
+    };
   }
 }
 
@@ -514,13 +534,15 @@ app.get('/api/colab-notebook', (_req, res) => {
   res.download(nbPath, 'mind-colab-gpu.ipynb');
 });
 
-// Public status (never leaks the Colab URL or worker secret)
+// Public status (never leaks the Colab URL, worker secret, or HF token)
 app.get('/api/gpu-status', async (_req, res) => {
   const cfg = await getStoredGpuConfig();
   return res.json({
     ok: true,
     configured: Boolean(cfg.colabUrl && isAllowedColabUrl(cfg.colabUrl)),
     gpuLabel: cfg.gpuLabel || '',
+    hfConfigured: Boolean(cfg.hfToken),
+    hfAccount: cfg.hfAccount || '',
     updatedAt: cfg.updatedAt || '',
   });
 });
@@ -532,8 +554,72 @@ app.get('/api/admin/gpu-config', verifyAdminMiddleware, async (_req, res) => {
     colabUrl: cfg.colabUrl,
     hasWorkerSecret: Boolean(cfg.colabSecret),
     gpuLabel: cfg.gpuLabel,
+    hasHfToken: Boolean(cfg.hfToken),
+    hfAccount: cfg.hfAccount,
     updatedAt: cfg.updatedAt,
   });
+});
+
+app.post('/api/admin/hf-token', verifyAdminMiddleware, async (req, res) => {
+  const rawToken = typeof req.body?.hfToken === 'string' ? req.body.hfToken.trim() : '';
+  const nowIso = new Date().toISOString();
+
+  if (!rawToken) {
+    await adminDb
+      .collection(GPU_CONFIG_COLLECTION)
+      .doc(GPU_CONFIG_DOC_ID)
+      .set(
+        {
+          hfToken: '',
+          hfAccount: '',
+          updatedAt: nowIso,
+          updatedBy: req.user.email,
+        },
+        { merge: true }
+      );
+    return res.json({ ok: true, hasHfToken: false, hfAccount: '', updatedAt: nowIso });
+  }
+
+  let hfAccount = '';
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const resp = await fetch('https://huggingface.co/api/whoami-v2', {
+      headers: { Authorization: `Bearer ${rawToken}` },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!resp.ok) {
+      return res.status(200).json({
+        ok: false,
+        error:
+          'Token do Hugging Face inválido. Gere um token gratuito do tipo "Read" em huggingface.co/settings/tokens.',
+      });
+    }
+    const info = await resp.json();
+    hfAccount = String(info?.name || info?.fullname || 'Hugging Face').slice(0, 80);
+  } catch (err) {
+    return res.status(200).json({
+      ok: false,
+      error: 'Não foi possível validar o token no Hugging Face agora. Tente novamente.',
+      detail: err?.message || String(err),
+    });
+  }
+
+  await adminDb
+    .collection(GPU_CONFIG_COLLECTION)
+    .doc(GPU_CONFIG_DOC_ID)
+    .set(
+      {
+        hfToken: rawToken,
+        hfAccount,
+        updatedAt: nowIso,
+        updatedBy: req.user.email,
+      },
+      { merge: true }
+    );
+
+  return res.json({ ok: true, hasHfToken: true, hfAccount, updatedAt: nowIso });
 });
 
 app.post('/api/admin/gpu-config', verifyAdminMiddleware, async (req, res) => {
@@ -543,13 +629,19 @@ app.post('/api/admin/gpu-config', verifyAdminMiddleware, async (req, res) => {
   const nowIso = new Date().toISOString();
 
   if (!rawUrl) {
-    await adminDb.collection(GPU_CONFIG_COLLECTION).doc(GPU_CONFIG_DOC_ID).set({
-      colabUrl: '',
-      colabSecret: '',
-      gpuLabel: '',
-      updatedAt: nowIso,
-      updatedBy: req.user.email,
-    });
+    await adminDb
+      .collection(GPU_CONFIG_COLLECTION)
+      .doc(GPU_CONFIG_DOC_ID)
+      .set(
+        {
+          colabUrl: '',
+          colabSecret: '',
+          gpuLabel: '',
+          updatedAt: nowIso,
+          updatedBy: req.user.email,
+        },
+        { merge: true }
+      );
     return res.json({
       ok: true,
       colabUrl: '',
@@ -605,13 +697,19 @@ app.post('/api/admin/gpu-config', verifyAdminMiddleware, async (req, res) => {
     });
   }
 
-  await adminDb.collection(GPU_CONFIG_COLLECTION).doc(GPU_CONFIG_DOC_ID).set({
-    colabUrl: rawUrl,
-    colabSecret: effectiveSecret,
-    gpuLabel,
-    updatedAt: nowIso,
-    updatedBy: req.user.email,
-  });
+  await adminDb
+    .collection(GPU_CONFIG_COLLECTION)
+    .doc(GPU_CONFIG_DOC_ID)
+    .set(
+      {
+        colabUrl: rawUrl,
+        colabSecret: effectiveSecret,
+        gpuLabel,
+        updatedAt: nowIso,
+        updatedBy: req.user.email,
+      },
+      { merge: true }
+    );
 
   return res.json({
     ok: true,
@@ -736,9 +834,12 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
     }
   }
 
-  const cleanToken = typeof hfToken === 'string' ? hfToken.trim() : '';
+  const userHfToken = typeof hfToken === 'string' ? hfToken.trim() : '';
+  const storedHfCfg = userHfToken ? null : await getStoredGpuConfig();
+  const cleanToken = userHfToken || storedHfCfg?.hfToken || '';
   const clientOpts = cleanToken ? { token: cleanToken } : undefined;
   const firstImageBlob = dataUrlToBlob(imageDataUrl);
+  const enhancedPromptEn = await enhancePromptForRealism(cleanPrompt);
 
   if (engine === 'hf-ltx-video') {
     try {
@@ -747,7 +848,7 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
 
       const client = await Client.connect('Lightricks/LTX-2.5', clientOpts);
       const result = await client.predict('/run', {
-        prompt: cleanPrompt,
+        prompt: enhancedPromptEn,
         image_path: handle_file(firstImageBlob),
         height,
         width,
@@ -769,7 +870,10 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
         });
       }
 
-      const enhancedPrompt = typeof result?.data?.[1] === 'string' ? result.data[1] : undefined;
+      const enhancedPrompt =
+        typeof result?.data?.[1] === 'string' && result.data[1].trim()
+          ? result.data[1]
+          : enhancedPromptEn;
       let videoDataUrl = videoUrl;
       try {
         videoDataUrl = await fetchVideoAsDataUrl(videoUrl, cleanToken);
@@ -806,10 +910,10 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
     const params = {
       input_image: handle_file(firstImageBlob),
       last_image: hasLastImage ? handle_file(dataUrlToBlob(lastImageDataUrl)) : null,
-      prompt: cleanPrompt,
+      prompt: enhancedPromptEn,
       steps: 6,
       negative_prompt:
-        'blurry, static, low quality, distorted face, extra limbs, watermark, text overlay, artifacts, overexposed',
+        'blurry, static, low quality, distorted face, extra limbs, watermark, text overlay, artifacts, overexposed, plastic skin, cartoon',
       duration_seconds: safeWanDuration,
       guidance_scale: 1,
       guidance_scale_2: 1,
@@ -839,8 +943,9 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
 
     return res.json({
       ok: true,
-      modelId: 'Wan 2.2 14B (r3gm)',
+      modelId: 'Wan 2.2 14B (ZeroGPU)',
       videoDataUrl,
+      enhancedPrompt: enhancedPromptEn,
     });
   } catch (primaryErr) {
     const primaryFormatted = formatZeroGpuError(primaryErr, 'Wan 2.2 14B');
@@ -861,9 +966,9 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
       const backupClient = await Client.connect('prithivMLmods/Wan2.2-Fast', clientOpts);
       const backupRes = await backupClient.predict('/generate_video', {
         image_b64: imageDataUrl,
-        prompt: cleanPrompt,
+        prompt: enhancedPromptEn,
         steps: 4,
-        negative_prompt: 'blurry, static, low quality, distorted, watermark',
+        negative_prompt: 'blurry, static, low quality, distorted, watermark, plastic skin',
         duration_seconds: safeWanDuration,
         guidance_scale: 1,
         guidance_scale_2: 1,
@@ -881,8 +986,9 @@ app.post('/api/generate-ai-video', verifyIdTokenMiddleware, aiVideoRateLimiter, 
         }
         return res.json({
           ok: true,
-          modelId: 'Wan 2.2 14B Fast',
+          modelId: 'Wan 2.2 14B Fast (ZeroGPU)',
           videoDataUrl,
+          enhancedPrompt: enhancedPromptEn,
         });
       }
     } catch (backupErr) {
